@@ -244,7 +244,7 @@ export function encodeQrMatrix(text) {
     }
   }
 
-  // Write format bits (ECC L = 01, Mask 0 = 000)
+  // Write format bits (ECC L = 01, Mask 0 = 000) — ISO/IEC 18004 Fig. 25 (both copies!)
   const fmt = computeFormatBits(0b01, 0);
   for (let i = 0; i <= 5; i++) setMod(8, i, (fmt >> (14 - i)) & 1, true);
   setMod(8, 7, (fmt >> 8) & 1, true);
@@ -252,7 +252,7 @@ export function encodeQrMatrix(text) {
   setMod(7, 8, (fmt >> 6) & 1, true);
   for (let i = 9; i < 15; i++) setMod(14 - i, 8, (fmt >> (14 - i)) & 1, true);
   for (let i = 0; i < 8; i++) setMod(8, size - 1 - i, (fmt >> i) & 1, true);
-  for (let i = 0; i < 7; i++) setMod(size - 7 + i, 8, (fmt >> (14 - i)) & 1, true);
+  for (let i = 0; i < 7; i++) setMod(size - 1 - i, 8, (fmt >> (14 - i)) & 1, true);
 
   return mat;
 }
@@ -260,7 +260,7 @@ export function encodeQrMatrix(text) {
 export function renderQrSvg(text, sizePx = 220) {
   const mat = encodeQrMatrix(text);
   const n = mat.length;
-  const quiet = 3;
+  const quiet = 4;
   const full = n + quiet * 2;
   const rects = [];
   for (let r = 0; r < n; r++) {

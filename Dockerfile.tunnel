@@ -1,0 +1,8 @@
+FROM cloudflare/cloudflared:latest AS cf
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates curl openssh-client
+COPY --from=cf /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY scripts/tunnel-watchdog.sh /usr/local/bin/tunnel-watchdog.sh
+RUN chmod +x /usr/local/bin/tunnel-watchdog.sh
+ENTRYPOINT ["/usr/local/bin/tunnel-watchdog.sh"]

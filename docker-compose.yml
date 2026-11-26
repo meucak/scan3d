@@ -8,8 +8,8 @@ services:
     restart: unless-stopped
     ports:
       - "8100:8100"
-    mem_limit: 4200m
-    memswap_limit: 6144m
+    mem_limit: 4800m
+    memswap_limit: 6656m
     cpus: 3.5
     dns:
       - 1.1.1.1
@@ -20,6 +20,8 @@ services:
       - DATA_DIR=/app/data
       - MODELS_DIR=/app/models
       - TUNNEL_LOG_PATH=/app/data/logs/cloudflared.log
+      - TUNNEL_STATUS_PATH=/app/data/logs/tunnel-status.json
+      - TUNNEL_METRICS_URL=http://scan3d-tunnel:20241
       - LAN_IP=192.168.1.100
       - TAILSCALE_IP=100.69.155.110
       - GITHUB_PAGES_URL=https://meucak.github.io/scan3d/
@@ -41,11 +43,21 @@ services:
       start_period: 20s
 
   scan3d-tunnel:
-    image: cloudflare/cloudflared:latest
+    image: scan3d-tunnel:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.tunnel
     container_name: scan3d-tunnel
     restart: unless-stopped
-    user: "0:0"
-    network_mode: "service:scan3d"
-    command: tunnel --no-autoupdate --url http://127.0.0.1:8100 --logfile /var/log/cloudflared.log
+    mem_limit: 128m
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    depends_on:
+      - scan3d
+    environment:
+      - TUNNEL_TARGET_URL=http://scan3d:8100
+      - TUNNEL_METRICS_ADDR=0.0.0.0:20241
+      - TUNNEL_STATUS_PATH=/var/log/tunnel-status.json
     volumes:
       - ./data/logs:/var/log

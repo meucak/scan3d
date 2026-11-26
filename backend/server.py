@@ -5,9 +5,12 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -55,12 +58,15 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
 CONFIG_PATH = DATA_DIR / "config.json"
+BEACON_CONFIG_PATH = DATA_DIR / ".beacon_config.json"
 TUNNEL_LOG_PATH = Path(os.environ.get("TUNNEL_LOG_PATH", "/app/data/logs/cloudflared.log"))
+TUNNEL_STATUS_PATH = Path(os.environ.get("TUNNEL_STATUS_PATH", "/app/data/logs/tunnel-status.json"))
+TUNNEL_METRICS_URL = os.environ.get("TUNNEL_METRICS_URL", "http://127.0.0.1:20241").rstrip("/")
 LAN_IP = os.environ.get("LAN_IP", "192.168.1.100")
 TAILSCALE_IP = os.environ.get("TAILSCALE_IP", "100.69.155.110")
 PORT = int(os.environ.get("PORT", "8100"))
@@ -69,7 +75,7 @@ GITHUB_PAGES_URL = os.environ.get("GITHUB_PAGES_URL", "https://meucak.github.io/
 SCANS_DIR.mkdir(parents=True, exist_ok=True)
 
 SCAN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
-TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:trycloudflare\.com|lhr\.life)")
 MAX_FRAMES = 48
 MAX_FILE_BYTES = 14 * 1024 * 1024      # 14 MB per photo
 MAX_VIDEO_BYTES = 120 * 1024 * 1024    # 120 MB for 360° phone walkaround video
@@ -81,6 +87,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    allow_private_network=True,
 )
 
 
@@ -91,6 +98,8 @@ async def security_headers_middleware(request: Request, call_next):
     resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
     resp.headers.setdefault("Permissions-Policy", "camera=(self), gyroscope=(self), accelerometer=(self)")
+    if request.headers.get("access-control-request-private-network", "").lower() == "true":
+        resp.headers["Access-Control-Allow-Private-Network"] = "true"
     return resp
 
 
@@ -98,6 +107,10 @@ _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan3d-worker"
 _jobs_lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
 _cfg_lock = threading.Lock()
+_tunnel_cache_lock = threading.Lock()
+_tunnel_cache: Dict[str, Any] = {"ts": 0.0, "url": None, "ready": False, "provider": None}
+_beacon_state_lock = threading.Lock()
+_beacon_state: Dict[str, Any] = {"synced": False, "url": None, "updated_at": None, "error": None}
 
 
 def _load_config() -> Dict[str, Any]:
@@ -130,7 +143,7 @@ def _get_hf_token(override: Optional[str] = None) -> Optional[str]:
     return env_tok or None
 
 
-def _read_tunnel_url() -> Optional[str]:
+def _read_tunnel_url_from_log() -> Optional[str]:
     try:
         if not TUNNEL_LOG_PATH.exists():
             return None
@@ -139,6 +152,163 @@ def _read_tunnel_url() -> Optional[str]:
         return matches[-1] if matches else None
     except Exception:
         return None
+
+
+def _get_live_tunnel_status(force: bool = False) -> tuple[Optional[str], bool, Optional[str]]:
+    """Read live watchdog status first (supports both cloudflared & localhost.run), then metrics/log."""
+    now = time.monotonic()
+    with _tunnel_cache_lock:
+        if not force and (now - _tunnel_cache["ts"]) < 5.0:
+            return _tunnel_cache["url"], bool(_tunnel_cache["ready"]), _tunnel_cache.get("provider")
+
+    url: Optional[str] = None
+    ready = False
+    provider: Optional[str] = None
+
+    # 1. Watchdog atomic status file (end-to-end verified across cloudflared + localhost.run)
+    try:
+        if TUNNEL_STATUS_PATH.exists():
+            st = json.loads(TUNNEL_STATUS_PATH.read_text(encoding="utf-8", errors="ignore"))
+            st_url = str(st.get("url") or "").strip().rstrip("/")
+            st_ready = bool(st.get("ready"))
+            st_prov = str(st.get("provider") or "").strip() or None
+            st_ts = float(st.get("updated_at") or 0)
+            if st_url.startswith("https://") and st_ready and (time.time() - st_ts) < 180.0:
+                url = st_url
+                ready = True
+                provider = st_prov
+    except Exception:
+        pass
+
+    # 2. Fallback: direct cloudflared metrics API
+    if not url:
+        try:
+            with urllib.request.urlopen(f"{TUNNEL_METRICS_URL}/quicktunnel", timeout=1.5) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                host = str(payload.get("hostname") or "").strip()
+                if host and re.match(r"^[a-zA-Z0-9.-]+$", host):
+                    url = f"https://{host}"
+                    provider = "cloudflared"
+        except Exception:
+            url = None
+
+        if url:
+            try:
+                with urllib.request.urlopen(f"{TUNNEL_METRICS_URL}/ready", timeout=1.5) as resp:
+                    r_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    ready = resp.status == 200 and int(r_data.get("readyConnections") or 0) >= 1
+            except Exception:
+                ready = False
+        else:
+            url = _read_tunnel_url_from_log()
+            if url:
+                provider = "cloudflared" if "trycloudflare.com" in url else "localhost.run"
+
+    with _tunnel_cache_lock:
+        _tunnel_cache.update({"ts": now, "url": url, "ready": ready, "provider": provider})
+    return url, ready, provider
+
+
+def _read_tunnel_url() -> Optional[str]:
+    url, _, _ = _get_live_tunnel_status()
+    return url
+
+
+def _verify_external_tunnel(tunnel_url: str) -> bool:
+    """Confirm the public HTTPS tunnel actually routes back to this Scan3D instance."""
+    try:
+        req = urllib.request.Request(
+            f"{tunnel_url.rstrip('/')}/api/health",
+            headers={"User-Agent": f"Scan3D/{APP_VERSION}"},
+        )
+        with urllib.request.urlopen(req, timeout=7.0) as resp:
+            if resp.status != 200:
+                return False
+            body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            return bool(body.get("ok") and body.get("app") == "scan3d")
+    except Exception:
+        return False
+
+
+def _publish_beacon_url(tunnel_url: str, provider: Optional[str] = None) -> bool:
+    """Publish live ephemeral HTTPS tunnel URL to the configured public GitHub Gist beacon."""
+    if not BEACON_CONFIG_PATH.exists():
+        return False
+    try:
+        cfg = json.loads(BEACON_CONFIG_PATH.read_text(encoding="utf-8"))
+        gist_id = str(cfg.get("gist_id") or "").strip()
+        filename = str(cfg.get("filename") or "scan3d-beacon.json").strip()
+        token = str(cfg.get("github_token") or "").strip()
+        if not (gist_id and token):
+            return False
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        beacon_body = {
+            "app": "scan3d",
+            "version": APP_VERSION,
+            "provider": provider or "unknown",
+            "tunnel_url": tunnel_url,
+            "updated_at": now_iso,
+        }
+        patch_payload = json.dumps({
+            "files": {
+                filename: {
+                    "content": json.dumps(beacon_body, indent=2) + "\n",
+                }
+            }
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{gist_id}",
+            data=patch_payload,
+            method="PATCH",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "User-Agent": f"Scan3D/{APP_VERSION}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            ok = 200 <= resp.status < 300
+        with _beacon_state_lock:
+            _beacon_state.update({
+                "synced": ok,
+                "url": tunnel_url if ok else _beacon_state.get("url"),
+                "updated_at": now_iso if ok else _beacon_state.get("updated_at"),
+                "error": None if ok else "HTTP error",
+            })
+        if ok:
+            print(f"[scan3d-beacon] Published live tunnel ({provider or 'tunnel'}): {tunnel_url}", file=sys.stderr, flush=True)
+        return ok
+    except Exception as exc:
+        with _beacon_state_lock:
+            _beacon_state.update({"synced": False, "error": str(exc)[:180]})
+        print(f"[scan3d-beacon] Publish failed: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def _beacon_sync_loop() -> None:
+    """Zero-CPU background watcher: syncs live tunnel URL to GitHub Gist whenever it changes."""
+    time.sleep(3.0)
+    last_published: Optional[str] = None
+    while True:
+        try:
+            url, ready, provider = _get_live_tunnel_status(force=True)
+            if url and ready and url != last_published:
+                if _verify_external_tunnel(url):
+                    if _publish_beacon_url(url, provider=provider):
+                        last_published = url
+        except Exception as exc:
+            print(f"[scan3d-beacon] Sync loop error: {exc}", file=sys.stderr, flush=True)
+        time.sleep(15.0)
+
+
+@app.on_event("startup")
+def _start_beacon_thread() -> None:
+    t = threading.Thread(target=_beacon_sync_loop, name="scan3d-beacon", daemon=True)
+    t.start()
 
 
 def _validate_scan_id(scan_id: str) -> Path:
@@ -247,8 +417,12 @@ def api_health() -> Dict[str, Any]:
     mvs_ok = colmap_openmvs_available()
     rembg_ok = RembgSegmenter.get_instance("fast").available
     tok = _get_hf_token()
+    tunnel_url, tunnel_ready, tunnel_provider = _get_live_tunnel_status()
+    with _beacon_state_lock:
+        beacon_synced = bool(_beacon_state["synced"] and _beacon_state["url"] == tunnel_url)
     with _jobs_lock:
         active = sum(1 for j in _jobs.values() if j["status"] in ("queued", "processing"))
+    pair_url = f"{GITHUB_PAGES_URL}?server={tunnel_url}" if tunnel_url else GITHUB_PAGES_URL
     return {
         "ok": True,
         "app": "scan3d",
@@ -260,7 +434,11 @@ def api_health() -> Dict[str, Any]:
         "depth_ready": depth_ok,
         "has_hf_token": bool(tok),
         "engines": ["ai3d", "photogrammetry", "turntable", "relief"],
-        "tunnel_url": _read_tunnel_url(),
+        "tunnel_url": tunnel_url,
+        "tunnel_ready": tunnel_ready,
+        "tunnel_provider": tunnel_provider,
+        "beacon_synced": beacon_synced,
+        "pair_url": pair_url,
         "lan_url": f"http://{LAN_IP}:{PORT}",
         "tailscale_url": f"http://{TAILSCALE_IP}:{PORT}",
         "pages_url": GITHUB_PAGES_URL,

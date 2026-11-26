@@ -1,4 +1,4 @@
-const CACHE = "scan3d-v2.0.0";
+const CACHE = "scan3d-v2.1.0";
 const ASSETS = [
   "./",
   "./index.html",
@@ -25,11 +25,12 @@ self.addEventListener("activate", (e) => {
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (url.pathname.startsWith("/api/") || e.request.method !== "GET") return;
+  // Never intercept cross-origin API/beacon requests or non-GET requests
+  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/") || e.request.method !== "GET") return;
   e.respondWith(
     fetch(e.request)
       .then((res) => {
-        if (res.ok && url.origin === self.location.origin) {
+        if (res.ok) {
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put(e.request, copy));
         }

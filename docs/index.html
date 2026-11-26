@@ -36,10 +36,10 @@
     </nav>
 
     <div class="topbar-actions">
-      <span id="backend-pill" class="status-pill" aria-live="polite">
+      <button type="button" id="backend-pill" class="status-pill" aria-live="polite" title="Kasa bağlantı durumu / Yeniden bağlan">
         <span class="status-dot" aria-hidden="true"></span>
-        <span id="backend-pill-text" data-i18n="backendOffline">Kasa Bağlı Değil</span>
-      </span>
+        <span id="backend-pill-text" data-i18n="backendConnecting">Kasa Aranıyor...</span>
+      </button>
       <button type="button" id="btn-pair-phone" class="icon-pill-btn" aria-label="Telefon ve Ayarlar">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
@@ -478,11 +478,13 @@
 
       <hr class="modal-sep" />
       <div class="field">
-        <label for="input-api-base">Kasa Sunucu Adresi (GitHub Pages'ten bağlanmak için)</label>
+        <label for="input-api-base">Kasa Sunucu Adresi (Otomatik bulunur veya manuel girilebilir)</label>
         <div class="inline-form">
           <input id="input-api-base" type="text" class="mono" placeholder="https://....trycloudflare.com" />
           <button type="button" id="btn-save-server" class="btn secondary sm">Bağlan</button>
+          <button type="button" id="btn-auto-discover" class="btn primary sm" data-i18n="autoDiscover">Otomatik Bul</button>
         </div>
+        <small id="pair-conn-hint" class="mono muted-txt"></small>
       </div>
 
       <div class="field">

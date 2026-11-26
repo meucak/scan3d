@@ -138,11 +138,16 @@ body {
   font-weight: 600;
   color: var(--ink-2);
   padding: 6px 11px;
+  min-height: 36px;
   border-radius: 99px;
   background: var(--surface-muted);
   border: 1px solid var(--border);
+  cursor: pointer;
+  font-family: inherit;
 }
+.status-pill:hover { border-color: var(--border-strong); }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-2); }
+.status-pill.connecting .status-dot { background: var(--accent); }
 .status-pill.online { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
 .status-pill.online .status-dot { background: var(--ok); }
 
@@ -783,7 +788,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   border-radius: 12px;
 }
 .pair-url-row { display: flex; gap: 8px; }
-.pair-alts { display: flex; flex-direction: column; gap: 4px; font-size: 0.76rem; color: var(--ink-2); font-family: var(--font-mono); }
+.pair-alts { display: flex; flex-direction: column; gap: 6px; font-size: 0.76rem; color: var(--ink-2); font-family: var(--font-mono); }
+.pair-alts a { color: var(--accent); text-decoration: underline; word-break: break-all; }
 
 .progress-track {
   width: 100%;

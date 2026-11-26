@@ -11,17 +11,47 @@ import { CameraCaptureEngine, normalizeImageFile } from "./camera.js";
 
 const $ = (id) => document.getElementById(id);
 
-// Optional remote Kasa backend URL (allows GitHub Pages to pair cleanly with Kasa HTTPS Tunnel!)
-function resolveInitialApiBase() {
-  const qp = new URLSearchParams(window.location.search).get("server");
-  if (qp && /^https?:\/\//i.test(qp)) {
-    const clean = qp.replace(/\/+$/, "");
-    localStorage.setItem("scan3d_api_base", clean);
-    return clean;
+const BEACON_GIST_ID = "95654b9479d12eba4218c62504ab0cdf";
+const BEACON_API_URL = `https://api.github.com/gists/${BEACON_GIST_ID}`;
+const BEACON_RAW_URL = `https://gist.githubusercontent.com/meucak/${BEACON_GIST_ID}/raw/scan3d-beacon.json`;
+const IS_GITHUB_PAGES = window.location.hostname.endsWith("github.io");
+
+function normalizeServerUrl(raw) {
+  let s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  if (!/^https?:\/\//i.test(s)) {
+    const isLocal = /^(localhost|127\.|192\.168\.|10\.|100\.)/i.test(s);
+    s = `${isLocal ? "http://" : "https://"}${s}`;
   }
-  const saved = (localStorage.getItem("scan3d_api_base") || "").replace(/\/+$/, "");
-  // If hosted on github.io, use saved Kasa URL if present; otherwise same-origin ""
-  if (window.location.hostname.endsWith("github.io")) return saved;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return u.origin;
+  } catch (_) {
+    return "";
+  }
+}
+
+// Optional remote Kasa backend URL (allows GitHub Pages to auto-pair with live Kasa HTTPS Tunnel!)
+function resolveInitialApiBase() {
+  const params = new URLSearchParams(window.location.search);
+  const qp = params.get("server");
+  if (qp) {
+    const clean = normalizeServerUrl(qp);
+    if (clean) {
+      localStorage.setItem("scan3d_api_base", clean);
+      // Keep the browser URL / PWA bookmark clean so future visits auto-discover seamlessly
+      try {
+        params.delete("server");
+        const qs = params.toString();
+        const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+        window.history.replaceState({}, "", nextUrl);
+      } catch (_) {}
+      return clean;
+    }
+  }
+  const saved = normalizeServerUrl(localStorage.getItem("scan3d_api_base") || "");
+  if (IS_GITHUB_PAGES) return saved;
   return "";
 }
 
@@ -31,6 +61,7 @@ const state = {
   theme: localStorage.getItem("scan3d_theme") || "light",
   lang: localStorage.getItem("scan3d_lang") || "tr",
   apiBase: resolveInitialApiBase(),
+  connecting: true,
   backendOnline: false,
   serverInfo: null,
   frames: [],            // [{ blob, thumbUrl, width, height, angleDeg, sharpness, matInfo? }]
@@ -193,11 +224,14 @@ function updateBackendBadge() {
   const pill = $("backend-pill");
   const txt = $("backend-pill-text");
   pill.classList.toggle("online", state.backendOnline);
+  pill.classList.toggle("connecting", !state.backendOnline && state.connecting);
   if (state.backendOnline && state.serverInfo) {
     const caps = [];
     if (state.serverInfo.triposr_ready) caps.push("TripoSR");
     if (state.serverInfo.colmap_openmvs_ready) caps.push("COLMAP");
     txt.textContent = caps.length ? `Kasa (${caps.join("+")})` : i18n.t("backendOnline");
+  } else if (state.connecting) {
+    txt.textContent = i18n.t("backendConnecting");
   } else {
     txt.textContent = i18n.t("backendOffline");
   }
@@ -269,8 +303,13 @@ async function handleStartCamera() {
     $("btn-torch").hidden = !caps.torch;
     $("btn-auto-cap").hidden = state.mode === "relief";
   } catch (_) {
+    if (!window.isSecureContext && state.serverInfo && state.serverInfo.tunnel_url) {
+      const httpsUrl = state.serverInfo.pair_url || state.serverInfo.tunnel_url;
+      $("vf-idle-msg").innerHTML = `${escapeHtml(i18n.t("cameraDenied"))} <a href="${escapeHtml(httpsUrl)}" style="color:#E8632C;text-decoration:underline;font-weight:700">HTTPS ile Aç →</a>`;
+    } else {
+      $("vf-idle-msg").textContent = i18n.t("cameraDenied");
+    }
     showToast(i18n.t("cameraDenied"), 5500);
-    $("vf-idle-msg").textContent = i18n.t("cameraDenied");
   }
 }
 
@@ -404,10 +443,21 @@ async function runServerReconstruction() {
     }
     const { job_id } = await res.json();
 
+    let pollFails = 0;
     while (true) {
-      await new Promise((r) => setTimeout(r, 650));
-      const jr = await fetch(apiUrl(`/api/jobs/${job_id}`));
-      const job = await jr.json();
+      await new Promise((r) => setTimeout(r, pollFails ? 1500 : 650));
+      let job;
+      try {
+        const jr = await fetchWithTimeout(apiUrl(`/api/jobs/${job_id}`), { cache: "no-store" }, 10000);
+        if (!jr.ok) throw new Error(`HTTP ${jr.status}`);
+        job = await jr.json();
+        pollFails = 0;
+      } catch (pollErr) {
+        pollFails += 1;
+        if (pollFails >= 12) throw pollErr;
+        showProgress(true, 12, `Bağlantı yenileniyor (${pollFails}/12)...`);
+        continue;
+      }
       showProgress(true, job.progress || 10, job.stage || "İşleniyor...");
       if (job.status === "done") {
         await loadServerScan(job.scan_id, job.meta);
@@ -425,6 +475,14 @@ async function runServerReconstruction() {
   } catch (err) {
     showProgress(false);
     showToast(`Hata: ${err.message}`, 6000);
+    // If the error was a network drop (e.g. rotated tunnel), silently re-discover Kasa
+    if (err instanceof TypeError || /fetch|network|abort/i.test(String(err.message || ""))) {
+      state.backendOnline = false;
+      updateBackendBadge();
+      checkBackendHealth({ allowDiscover: true, forceDiscover: true }).then((ok) => {
+        if (ok) showToast(i18n.t("reconnected"), 3000);
+      });
+    }
   }
 }
 
@@ -603,32 +661,109 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-async function openPairModal() {
-  const modal = $("modal-pair");
-  modal.hidden = false;
-  await checkBackendHealth();
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeHealth(baseUrl, timeoutMs = 4200) {
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/api/health`, { cache: "no-store" }, timeoutMs);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.ok === true) return data;
+  } catch (_) {}
+  return null;
+}
+
+async function fetchBeaconEndpoints() {
+  const entries = [];
+  const collect = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    const ts = Date.parse(obj.updated_at || "") || 0;
+    for (const key of ["tunnel_url", "alt_tunnel_url"]) {
+      const u = normalizeServerUrl(obj[key]);
+      if (u && u.startsWith("https://")) entries.push({ url: u, ts });
+    }
+  };
+
+  // Query GitHub Gist API (0s fresh) and Raw CDN (immune to mobile CGNAT 60/hr API rate-limit) in parallel
+  const [apiRes, rawRes] = await Promise.allSettled([
+    (async () => {
+      const res = await fetchWithTimeout(
+        BEACON_API_URL,
+        { cache: "no-store", headers: { Accept: "application/vnd.github+json" } },
+        4500,
+      );
+      if (!res.ok) return null;
+      const gist = await res.json();
+      const rawContent = gist?.files?.["scan3d-beacon.json"]?.content;
+      return rawContent ? JSON.parse(rawContent) : null;
+    })(),
+    (async () => {
+      const res = await fetchWithTimeout(`${BEACON_RAW_URL}?t=${Date.now()}`, { cache: "no-store" }, 4500);
+      return res.ok ? await res.json() : null;
+    })(),
+  ]);
+
+  if (apiRes.status === "fulfilled" && apiRes.value) collect(apiRes.value);
+  if (rawRes.status === "fulfilled" && rawRes.value) collect(rawRes.value);
+
+  entries.sort((a, b) => b.ts - a.ts);
+  const urls = [];
+  for (const e of entries) {
+    if (!urls.includes(e.url)) urls.push(e.url);
+  }
+  return urls;
+}
+
+function renderPairModalState() {
   const info = state.serverInfo;
+  const liveTunnel = (info && info.tunnel_url) || (state.apiBase.startsWith("https://") ? state.apiBase : null);
+  const pagesBase = (info && info.pages_url) || "https://meucak.github.io/scan3d/";
   const targetUrl =
-    (info && info.tunnel_url) ||
-    (window.location.protocol === "https:" ? window.location.href : null) ||
-    (info && info.pages_url) ||
-    window.location.href;
+    (info && info.pair_url) ||
+    (liveTunnel ? `${pagesBase}?server=${encodeURIComponent(liveTunnel)}` : null) ||
+    (window.location.protocol === "https:" ? window.location.href : pagesBase);
 
   $("pair-url-input").value = targetUrl;
   $("qr-container").innerHTML = renderQrSvg(targetUrl, 212);
-  $("input-api-base").value = state.apiBase || (info && info.tunnel_url) || "";
+  $("input-api-base").value = state.apiBase || liveTunnel || "";
 
   const alts = [];
-  if (info && info.tunnel_url) alts.push(`HTTPS Tünel: ${info.tunnel_url}`);
-  else if (state.backendOnline) alts.push(i18n.t("tunnelPending"));
-  if (info && info.lan_url) alts.push(`Yerel Ağ (LAN): ${info.lan_url}`);
-  if (info && info.tailscale_url) alts.push(`Tailscale: ${info.tailscale_url}`);
-  if (info && info.pages_url) alts.push(`GitHub Pages: ${info.pages_url}`);
-  $("pair-alt-links").innerHTML = alts.map((t) => `<span>${escapeHtml(t)}</span>`).join("");
+  if (liveTunnel) {
+    alts.push(`<span>HTTPS Tünel: <a href="${escapeHtml(liveTunnel)}" target="_blank" rel="noopener">${escapeHtml(liveTunnel)}</a></span>`);
+  } else if (state.backendOnline) {
+    alts.push(`<span>${escapeHtml(i18n.t("tunnelPending"))}</span>`);
+  }
+  alts.push(`<span>Kalıcı PWA (Oto-Bağlan): <a href="${escapeHtml(pagesBase)}" target="_blank" rel="noopener">${escapeHtml(pagesBase)}</a></span>`);
+  if (info && info.lan_url) alts.push(`<span>Yerel Ağ (LAN): <a href="${escapeHtml(info.lan_url)}" target="_blank" rel="noopener">${escapeHtml(info.lan_url)}</a></span>`);
+  if (info && info.tailscale_url) alts.push(`<span>Tailscale: <a href="${escapeHtml(info.tailscale_url)}" target="_blank" rel="noopener">${escapeHtml(info.tailscale_url)}</a></span>`);
+  $("pair-alt-links").innerHTML = alts.join("");
+
+  const hintEl = $("pair-conn-hint");
+  if (hintEl) {
+    hintEl.textContent = state.backendOnline
+      ? `✓ Bağlı: ${state.apiBase || window.location.origin}`
+      : "Kasa sunucusu aranıyor — Kasa açıksa 'Otomatik Bul' ile anında bağlanır.";
+  }
+}
+
+async function openPairModal() {
+  const modal = $("modal-pair");
+  modal.hidden = false;
+  renderPairModalState();
+  await checkBackendHealth({ allowDiscover: true });
+  renderPairModalState();
 
   if (state.backendOnline) {
     try {
-      const sr = await (await fetch(apiUrl("/api/settings"))).json();
+      const sr = await (await fetchWithTimeout(apiUrl("/api/settings"), { cache: "no-store" }, 4000)).json();
       $("hf-token-status").textContent = sr.has_hf_token
         ? `✓ HF Token kayıtlı (${sr.hf_token_hint})`
         : "Kayıtlı token yok (Anonim GPU + Sınırsız Yerel TripoSR aktif)";
@@ -638,22 +773,57 @@ async function openPairModal() {
   }
 }
 
-async function checkBackendHealth() {
-  try {
-    const res = await fetch(apiUrl("/api/health"), { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.ok) {
+let _healthInFlight = null;
+async function checkBackendHealth({ allowDiscover = true, forceDiscover = false } = {}) {
+  if (_healthInFlight && !forceDiscover) return _healthInFlight;
+  const run = (async () => {
+    if (!state.backendOnline) {
+      state.connecting = true;
+      updateBackendBadge();
+    }
+
+    // 1. Try current endpoint first (same-origin on Kasa/Tunnel, or saved tunnel on GitHub Pages)
+    if (!forceDiscover && (!IS_GITHUB_PAGES || state.apiBase)) {
+      const data = await probeHealth(state.apiBase, 3800);
+      if (data) {
         state.backendOnline = true;
+        state.connecting = false;
         state.serverInfo = data;
         updateBackendBadge();
         return true;
       }
     }
-  } catch (_) {}
-  state.backendOnline = false;
-  updateBackendBadge();
-  return false;
+
+    // 2. Auto-discover live Kasa HTTPS tunnel via GitHub Gist beacon (works on GitHub Pages AND stale cached tunnel PWAs!)
+    if (allowDiscover) {
+      const candidates = await fetchBeaconEndpoints();
+      for (const cand of candidates) {
+        if (!forceDiscover && cand === state.apiBase) continue;
+        const data = await probeHealth(cand, 5500);
+        if (data) {
+          state.apiBase = cand;
+          localStorage.setItem("scan3d_api_base", cand);
+          state.backendOnline = true;
+          state.connecting = false;
+          state.serverInfo = data;
+          updateBackendBadge();
+          return true;
+        }
+      }
+    }
+
+    state.backendOnline = false;
+    state.connecting = false;
+    updateBackendBadge();
+    return false;
+  })();
+
+  _healthInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (_healthInFlight === run) _healthInFlight = null;
+  }
 }
 
 async function loadDemoModel() {
@@ -806,7 +976,19 @@ function bindEvents() {
     btn.addEventListener("click", () => handleExport(btn.getAttribute("data-export")));
   });
 
-  // Phone Pairing + Server URL + HF Token Settings
+  // Phone Pairing + Server URL + Auto-Discovery + HF Token Settings
+  $("backend-pill").addEventListener("click", async () => {
+    if (!state.backendOnline) {
+      showToast(i18n.t("backendConnecting"), 2200);
+      const ok = await checkBackendHealth({ allowDiscover: true, forceDiscover: true });
+      if (ok) {
+        showToast(i18n.t("reconnected"), 3200);
+        refreshVault();
+        return;
+      }
+    }
+    openPairModal();
+  });
   $("btn-pair-phone").addEventListener("click", openPairModal);
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => { $(btn.getAttribute("data-close")).hidden = true; });
@@ -822,13 +1004,52 @@ function bindEvents() {
     }
   });
   $("btn-save-server").addEventListener("click", async () => {
-    const val = $("input-api-base").value.trim().replace(/\/+$/, "");
+    const raw = $("input-api-base").value;
+    const val = normalizeServerUrl(raw);
+    if (raw.trim() && !val) {
+      showToast("Geçersiz sunucu adresi (ör: https://....trycloudflare.com)", 4500);
+      return;
+    }
+    if (window.location.protocol === "https:" && val.startsWith("http://")) {
+      showToast(i18n.t("mixedContentWarn"), 5500);
+      return;
+    }
     state.apiBase = val;
+    $("input-api-base").value = val;
     localStorage.setItem("scan3d_api_base", val);
-    const ok = await checkBackendHealth();
-    showToast(ok ? "Kasa sunucusuna bağlanıldı!" : "Sunucuya erişilemedi (adresi kontrol edin)");
+    const ok = await checkBackendHealth({ allowDiscover: false });
+    renderPairModalState();
+    showToast(ok ? "Kasa sunucusuna bağlanıldı!" : "Sunucuya erişilemedi (Otomatik Bul'u deneyin)");
     if (ok) refreshVault();
   });
+  $("btn-auto-discover").addEventListener("click", async () => {
+    showToast(i18n.t("backendConnecting"), 2200);
+    const ok = await checkBackendHealth({ allowDiscover: true, forceDiscover: true });
+    renderPairModalState();
+    showToast(ok ? i18n.t("reconnected") : "Canlı Kasa tüneli bulunamadı — Kasa'nın açık olduğundan emin olun.", 4200);
+    if (ok) refreshVault();
+  });
+  window.addEventListener("online", () => {
+    if (!state.backendOnline) {
+      checkBackendHealth({ allowDiscover: true }).then((ok) => {
+        if (ok) { showToast(i18n.t("reconnected")); refreshVault(); }
+      });
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !state.backendOnline) {
+      checkBackendHealth({ allowDiscover: true }).then((ok) => {
+        if (ok) refreshVault();
+      });
+    }
+  });
+  setInterval(() => {
+    if (!document.hidden && !state.backendOnline) {
+      checkBackendHealth({ allowDiscover: true }).then((ok) => {
+        if (ok) { showToast(i18n.t("reconnected")); refreshVault(); }
+      });
+    }
+  }, 15000);
   $("btn-save-token").addEventListener("click", async () => {
     if (!state.backendOnline) { showToast(i18n.t("needBackend")); return; }
     const tok = $("input-hf-token").value.trim();
@@ -859,7 +1080,7 @@ async function init() {
   bindEvents();
 
   if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").then((reg) => reg.update().catch(() => {})).catch(() => {});
   }
 
   const online = await checkBackendHealth();

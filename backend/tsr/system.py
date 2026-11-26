@@ -63,11 +63,19 @@ class TSR(BaseModule):
                 repo_id=pretrained_model_name_or_path, filename=weight_name
             )
 
+        import gc
+
         cfg = OmegaConf.load(config_path)
         OmegaConf.resolve(cfg)
         model = cls(cfg)
-        ckpt = torch.load(weight_path, map_location="cpu")
-        model.load_state_dict(ckpt)
+        try:
+            ckpt = torch.load(weight_path, map_location="cpu", weights_only=True, mmap=True)
+            model.load_state_dict(ckpt, assign=True)
+        except Exception:
+            ckpt = torch.load(weight_path, map_location="cpu", weights_only=False)
+            model.load_state_dict(ckpt)
+        del ckpt
+        gc.collect()
         return model
 
     def configure(self):
