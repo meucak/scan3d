@@ -1,0 +1,45 @@
+services:
+  scan3d:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: scan3d
+    restart: unless-stopped
+    ports:
+      - "8100:8100"
+    mem_limit: 2560m
+    cpus: 3.0
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      - PORT=8100
+      - DOCS_DIR=/app/docs
+      - DATA_DIR=/app/data
+      - MODELS_DIR=/app/models
+      - TUNNEL_LOG_PATH=/app/data/logs/cloudflared.log
+      - LAN_IP=192.168.1.100
+      - TAILSCALE_IP=100.69.155.110
+      - GITHUB_PAGES_URL=https://meucak.github.io/scan3d/
+      - ORT_THREADS=3
+    volumes:
+      - ./backend:/app/backend:ro
+      - ./docs:/app/docs:ro
+      - ./data:/app/data
+      - ./models:/app/models
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8100/api/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  scan3d-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: scan3d-tunnel
+    restart: unless-stopped
+    user: "0:0"
+    network_mode: "service:scan3d"
+    command: tunnel --no-autoupdate --url http://127.0.0.1:8100 --logfile /var/log/cloudflared.log
+    volumes:
+      - ./data/logs:/var/log

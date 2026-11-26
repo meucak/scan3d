@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#141517" />
+  <meta name="description" content="Scan3D — Telefon kamerasıyla gerçek 3D tarama ve su geçirmez STL, 3MF, OBJ, PLY, GLB dışa aktarımı." />
+  <title>Scan3D — Metrik 3D Tarayıcı Stüdyosu</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">İçeriğe geç</a>
+
+  <header class="topbar" role="banner">
+    <div class="brand">
+      <img src="./icons/icon.svg" alt="" width="30" height="30" class="brand-icon" />
+      <div class="brand-text">
+        <h1 class="brand-title" data-i18n="appTitle">Scan3D</h1>
+        <span class="brand-sub" data-i18n="appSub">Metrik 3D Tarayıcı Stüdyosu</span>
+      </div>
+    </div>
+
+    <nav class="seg-nav desktop-nav" aria-label="Ana gezinme">
+      <button type="button" class="seg-btn active" data-view="scan" aria-pressed="true">
+        <span data-i18n="tabScan">Tara</span>
+      </button>
+      <button type="button" class="seg-btn" data-view="studio" aria-pressed="false">
+        <span data-i18n="tabStudio">3D Stüdyo</span>
+      </button>
+      <button type="button" class="seg-btn" data-view="vault" aria-pressed="false">
+        <span data-i18n="tabVault">Kasa</span>
+        <span id="vault-badge" class="count-pill" hidden>0</span>
+      </button>
+    </nav>
+
+    <div class="topbar-actions">
+      <span id="backend-pill" class="status-pill" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="backend-pill-text" data-i18n="backendOffline">Çevrimdışı Tarayıcı Motoru</span>
+      </span>
+      <button type="button" id="btn-pair-phone" class="icon-pill-btn" aria-label="Telefonu Bağla">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+          <rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v7h-6"/>
+        </svg>
+        <span class="hide-sm" data-i18n="phonePair">Telefonu Bağla</span>
+      </button>
+      <button type="button" id="btn-theme" class="icon-btn" aria-label="Tema değiştir" title="Tema değiştir">
+        <svg id="theme-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+      <button type="button" id="btn-lang" class="lang-btn" aria-label="Dil değiştir">EN</button>
+    </div>
+  </header>
+
+  <main id="main-content" class="workspace">
+    <!-- VIEW 1: CAMERA & CAPTURE -->
+    <section id="view-scan" class="view-pane active" aria-labelledby="scan-heading">
+      <h2 id="scan-heading" class="sr-only">3D Tarama Yakalama Alanı</h2>
+
+      <div class="scan-stage">
+        <!-- Mode selector pills -->
+        <div class="mode-strip" role="radiogroup" aria-label="Tarama modu">
+          <button type="button" class="mode-card active" data-mode="instant" role="radio" aria-checked="true">
+            <strong data-i18n="modeInstant">Anlık 3D</strong>
+            <small>AI Derinlik • 1 kare</small>
+          </button>
+          <button type="button" class="mode-card" data-mode="orbit" role="radio" aria-checked="false">
+            <strong data-i18n="modeOrbit">360° Tur</strong>
+            <small>SIFT + TSDF • 8–24 kare</small>
+          </button>
+          <button type="button" class="mode-card" data-mode="turntable" role="radio" aria-checked="false">
+            <strong data-i18n="modeTurntable">Metrik Mat</strong>
+            <small>ArUco ±1 mm • 8–24 kare</small>
+          </button>
+        </div>
+        <p id="mode-hint" class="mode-hint" data-i18n="modeInstantHint">Tek fotoğrafla yapay zeka derinlik taraması (2 sn • mat gerekmez)</p>
+
+        <!-- Camera Viewfinder -->
+        <div class="viewfinder-wrap" id="viewfinder-wrap">
+          <video id="camera-video" autoplay playsinline muted aria-label="Canlı kamera önizlemesi"></video>
+
+          <!-- Reticle & 360° Coverage Ring Overlay -->
+          <div class="vf-overlay" aria-hidden="true">
+            <svg id="coverage-ring" class="coverage-ring" viewBox="0 0 220 220"></svg>
+            <div class="vf-crosshair"></div>
+          </div>
+
+          <!-- Top Viewfinder HUD -->
+          <div class="vf-hud-top">
+            <span class="hud-chip" id="hud-sharpness">
+              <span data-i18n="sharpness">Netlik</span>: <strong id="val-sharpness">--</strong>
+            </span>
+            <span class="hud-chip" id="hud-frames">
+              <strong id="val-frames">0</strong> <span data-i18n="framesCount">kare</span>
+            </span>
+            <span class="hud-chip" id="hud-mat-status" hidden>
+              <strong id="val-mat-status" data-i18n="matSearching">ArUco Mat Aranıyor...</strong>
+            </span>
+          </div>
+
+          <!-- Idle / Start Camera prompt -->
+          <div id="vf-idle" class="vf-idle">
+            <div class="vf-idle-card">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                <circle cx="12" cy="13" r="4"/>
+              </svg>
+              <p id="vf-idle-msg">Canlı telefon kamerasını açın veya galeriden fotoğraf seçin.</p>
+              <div class="vf-idle-btns">
+                <button type="button" id="btn-start-cam" class="btn primary">
+                  <span data-i18n="startCamera">Kamerayı Aç</span>
+                </button>
+                <label class="btn secondary" for="input-native-cam">
+                  <span data-i18n="nativeCamera">Telefon Kamerası</span>
+                </label>
+                <label class="btn ghost" for="input-gallery">
+                  <span data-i18n="importPhotos">Fotoğraf Seç</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Camera Controls Bar -->
+          <div id="vf-controls" class="vf-controls" hidden>
+            <div class="vf-aux-left">
+              <button type="button" id="btn-torch" class="vf-tool-btn" aria-label="Flaş" title="Flaş" hidden>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </button>
+              <button type="button" id="btn-flip" class="vf-tool-btn" aria-label="Kamera değiştir" title="Kamera değiştir">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              </button>
+              <button type="button" id="btn-stop-cam" class="vf-tool-btn" aria-label="Kamerayı kapat" title="Kamerayı kapat">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+
+            <button type="button" id="btn-shutter" class="shutter-btn" aria-label="Kare Çek">
+              <span class="shutter-core"></span>
+            </button>
+
+            <div class="vf-aux-right">
+              <button type="button" id="btn-auto-cap" class="vf-pill-btn" aria-pressed="false">
+                <span data-i18n="autoCaptureOff">Oto-Çekim</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="shutter-flash" class="shutter-flash" aria-hidden="true"></div>
+        </div>
+
+        <!-- Hidden file inputs -->
+        <input id="input-gallery" type="file" accept="image/*" multiple hidden />
+        <input id="input-native-cam" type="file" accept="image/*" capture="environment" hidden />
+        <input id="input-bg-mat" type="file" accept="image/*" hidden />
+        <input id="input-mesh-file" type="file" accept=".stl,.obj" hidden />
+
+        <!-- Captured Frames Filmstrip -->
+        <div class="filmstrip-bar">
+          <div class="filmstrip-head">
+            <span class="filmstrip-title">Yakalanan Kareler (<span id="strip-count">0</span>)</span>
+            <div class="filmstrip-actions">
+              <label class="text-btn" for="input-gallery">+ <span data-i18n="importPhotos">Fotoğraf Seç</span></label>
+              <button type="button" id="btn-clear-frames" class="text-btn danger" disabled data-i18n="clearFrames">Temizle</button>
+            </div>
+          </div>
+          <div id="filmstrip-list" class="filmstrip-list" role="list" aria-label="Yakalanan fotoğraf kareleri"></div>
+        </div>
+      </div>
+
+      <!-- Right Inspector: Scan Parameters & Trigger -->
+      <aside class="inspector" aria-label="Tarama ayarları">
+        <div class="panel-group">
+          <h3 class="panel-title">Tarama Ayarları</h3>
+
+          <div class="field">
+            <label for="scan-name">Tarama Adı</label>
+            <input id="scan-name" type="text" maxlength="60" placeholder="Tarama adı (opsiyonel)" />
+          </div>
+
+          <div class="field">
+            <label for="opt-quality" data-i18n="quality">Çözünürlük</label>
+            <select id="opt-quality">
+              <option value="fast">Hızlı (1–3 sn)</option>
+              <option value="balanced" selected>Dengeli (Önerilen)</option>
+              <option value="high">Yüksek Detay</option>
+            </select>
+          </div>
+
+          <div class="field" id="field-target-size">
+            <div class="field-row">
+              <label for="opt-size" data-i18n="targetSize">Hedef Boyut (mm)</label>
+              <output id="out-size" for="opt-size" class="mono">100 mm</output>
+            </div>
+            <input id="opt-size" type="range" min="25" max="280" step="5" value="100" />
+          </div>
+
+          <div id="instant-only-fields">
+            <div class="field">
+              <div class="field-row">
+                <label for="opt-depth" data-i18n="depthScale">Derinlik (mm)</label>
+                <output id="out-depth" for="opt-depth" class="mono">28 mm</output>
+              </div>
+              <input id="opt-depth" type="range" min="4" max="80" step="2" value="28" />
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="opt-base" data-i18n="baseThick">Taban Kalınlığı (mm)</label>
+                <output id="out-base" for="opt-base" class="mono">4 mm</output>
+              </div>
+              <input id="opt-base" type="range" min="1" max="20" step="1" value="4" />
+            </div>
+
+            <div class="field">
+              <label for="opt-solid" data-i18n="solidMode">Kapatma Modu</label>
+              <select id="opt-solid">
+                <option value="flat_back">Düz Taban (Baskıya Hazır)</option>
+                <option value="symmetric_3d">Simetrik Çift Yüz 3D</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="opt-mask" data-i18n="maskMode">Nesne Kesimi</label>
+              <select id="opt-mask">
+                <option value="auto">Otomatik Ön Plan</option>
+                <option value="full">Tam Kare Rölyef</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="turntable-only-fields" hidden>
+            <div class="callout-card">
+              <strong>A4 ArUco Kalibrasyon Matı (1:1)</strong>
+              <p>Matı %100 ölçekte yazdırın veya bir tablet ekranında açıp nesneyi merkez daireye koyun.</p>
+              <div class="btn-row">
+                <a id="btn-download-mat" class="btn secondary sm" href="./Scan3D_Metrik_Mat_A4_1to1.svg" download="Scan3D_Metrik_Mat_A4_1to1.svg" data-i18n="downloadMat">Matı İndir (SVG)</a>
+                <button type="button" id="btn-preview-mat" class="btn ghost sm" data-i18n="printMat">Önizle / Yazdır</button>
+              </div>
+              <label class="btn ghost sm full-w" for="input-bg-mat" id="lbl-bg-mat">
+                <span data-i18n="emptyMatBtn">Boş Mat Referansı (Opsiyonel)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="opt-smooth" data-i18n="smoothIters">Yumuşatma</label>
+              <output id="out-smooth" for="opt-smooth" class="mono">5</output>
+            </div>
+            <input id="opt-smooth" type="range" min="0" max="12" step="1" value="5" />
+          </div>
+        </div>
+
+        <div class="panel-group sticky-cta">
+          <button type="button" id="btn-build-3d" class="btn primary lg full-w" disabled>
+            <span data-i18n="build3d">3D Model Oluştur</span>
+          </button>
+          <div class="quick-links">
+            <button type="button" id="btn-load-demo" class="text-btn" data-i18n="demoScan">Örnek 3D Model</button>
+            <label class="text-btn" for="input-mesh-file" data-i18n="importMesh">STL/OBJ Aç</label>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- VIEW 2: 3D STUDIO & EXPORT -->
+    <section id="view-studio" class="view-pane" aria-labelledby="studio-heading">
+      <h2 id="studio-heading" class="sr-only">3D Model İnceleme ve Dışa Aktarma Stüdyosu</h2>
+
+      <div class="viewport-stage">
+        <div class="canvas-shell" id="canvas-shell">
+          <canvas id="gl-canvas" aria-label="Etkileşimli 3D tarama görünümü"></canvas>
+          <canvas id="overlay-canvas" aria-hidden="true"></canvas>
+
+          <!-- Floating Viewport Toolbar -->
+          <div class="vp-top-hud">
+            <span id="vp-model-name" class="hud-chip strong">Scan3D</span>
+            <span id="vp-watertight" class="badge ok" hidden>Su Geçirmez</span>
+            <span id="vp-renderer-tag" class="hud-chip mono">WebGL2</span>
+          </div>
+
+          <div class="vp-bottom-bar" role="toolbar" aria-label="Görünüm araçları">
+            <button type="button" class="vp-btn active" data-mat="color" data-i18n="matColor">Gerçek Renk</button>
+            <button type="button" class="vp-btn" data-mat="clay" data-i18n="matClay">Stüdyo Kil</button>
+            <button type="button" class="vp-btn" data-mat="metal" data-i18n="matMetal">Alüminyum</button>
+            <button type="button" class="vp-btn" data-mat="normals" data-i18n="matNormals">Normal</button>
+            <button type="button" id="btn-wire" class="vp-btn" aria-pressed="false" data-i18n="wireframe">Tel Kafes</button>
+            <button type="button" id="btn-cams" class="vp-btn active" aria-pressed="true" data-i18n="cameras">Kameralar</button>
+            <button type="button" id="btn-caliper" class="vp-btn" aria-pressed="false" data-i18n="caliper">Kumpas</button>
+            <button type="button" id="btn-reset-cam" class="vp-btn" data-i18n="resetView">Sıfırla</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="inspector" aria-label="Model metroloji ve dışa aktarma">
+        <!-- Export Panel FIRST — highest priority action for user! -->
+        <div class="panel-group">
+          <h3 class="panel-title" data-i18n="exportTitle">3D Dosya Çıktısı</h3>
+          <div class="export-grid">
+            <button type="button" class="export-btn primary-exp" data-export="stl">
+              <strong>.STL</strong>
+              <span>3D Baskı / CAD</span>
+            </button>
+            <button type="button" class="export-btn primary-exp" data-export="3mf">
+              <strong>.3MF</strong>
+              <span>Renkli Slicer</span>
+            </button>
+            <button type="button" class="export-btn" data-export="obj">
+              <strong>.OBJ</strong>
+              <span>Blender / CAD</span>
+            </button>
+            <button type="button" class="export-btn" data-export="ply">
+              <strong>.PLY</strong>
+              <span>MeshLab</span>
+            </button>
+            <button type="button" class="export-btn" data-export="glb">
+              <strong>.GLB</strong>
+              <span>Web / AR</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Metrology Telemetry -->
+        <div class="panel-group">
+          <h3 class="panel-title">Metroloji & Baskı Sağlığı</h3>
+          <dl class="metrics-grid">
+            <div class="metric-box">
+              <dt data-i18n="dimsLabel">Boyutlar (G×D×Y)</dt>
+              <dd id="m-dims" class="mono">--</dd>
+            </div>
+            <div class="metric-box">
+              <dt data-i18n="facesLabel">Üçgen</dt>
+              <dd id="m-faces" class="mono">--</dd>
+            </div>
+            <div class="metric-box">
+              <dt data-i18n="volumeLabel">Hacim</dt>
+              <dd id="m-vol" class="mono">--</dd>
+            </div>
+            <div class="metric-box">
+              <dt data-i18n="plaLabel">Tahmini PLA</dt>
+              <dd id="m-pla" class="mono">--</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- Precision Editing Tools -->
+        <div class="panel-group">
+          <h3 class="panel-title">Hassas Kalibrasyon & Kesit</h3>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="slider-slice" data-i18n="sliceZ">Kesit Düzlemi (Z)</label>
+              <output id="out-slice" for="slider-slice" class="mono">100%</output>
+            </div>
+            <input id="slider-slice" type="range" min="5" max="100" step="1" value="100" />
+          </div>
+
+          <div id="caliper-box" class="sub-card" hidden>
+            <p id="caliper-status" class="mono" data-i18n="caliperHint">Model üzerinde iki noktaya dokunun</p>
+            <div class="inline-form">
+              <label for="caliper-real-mm" class="sr-only">Gerçek mesafe (mm)</label>
+              <input id="caliper-real-mm" type="number" min="1" max="2000" step="0.5" placeholder="Gerçek mm" />
+              <button type="button" id="btn-caliper-apply" class="btn primary sm" disabled data-i18n="caliperApply">Ölçekle</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="input-trim-mm" data-i18n="trimBase">Tabanı Düzle (mm)</label>
+              <span class="mono">Z=0</span>
+            </div>
+            <div class="inline-form">
+              <input id="input-trim-mm" type="number" min="0.5" max="80" step="0.5" value="2.0" />
+              <button type="button" id="btn-trim-base" class="btn secondary sm" data-i18n="applyTrim">Tabanı Kes</button>
+              <button type="button" id="btn-smooth-mesh" class="btn ghost sm" data-i18n="applySmooth">Yumuşat</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- VIEW 3: SCAN VAULT -->
+    <section id="view-vault" class="view-pane" aria-labelledby="vault-heading">
+      <div class="vault-header">
+        <div>
+          <h2 id="vault-heading">Kasa 3D Tarama Arşivi</h2>
+          <p class="vault-sub">Telefonda taranan modeller anında burada ve masaüstünde görünür.</p>
+        </div>
+        <button type="button" id="btn-refresh-vault" class="btn secondary sm">Yenile</button>
+      </div>
+      <div id="vault-grid" class="vault-grid"></div>
+      <div id="vault-empty" class="empty-state" hidden>
+        <p data-i18n="vaultEmpty">Henüz kayıtlı 3D tarama yok.</p>
+        <button type="button" id="btn-vault-start" class="btn primary">Yeni Tarama Başlat</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-nav" aria-label="Mobil gezinme">
+    <button type="button" class="mnav-btn active" data-view="scan" aria-pressed="true">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      <span data-i18n="tabScan">Tara</span>
+    </button>
+    <button type="button" class="mnav-btn" data-view="studio" aria-pressed="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="15.5"/><polyline points="22 8.5 12 15.5 2 8.5"/></svg>
+      <span data-i18n="tabStudio">3D Stüdyo</span>
+    </button>
+    <button type="button" class="mnav-btn" data-view="vault" aria-pressed="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <span data-i18n="tabVault">Kasa</span>
+    </button>
+  </nav>
+
+  <!-- Phone Pairing QR Modal -->
+  <div id="modal-pair" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pair-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="pair-title" data-i18n="phonePairTitle">Telefon Kamerasıyla Bağlan (HTTPS)</h2>
+        <button type="button" class="icon-btn modal-close" data-close="modal-pair" aria-label="Kapat">✕</button>
+      </div>
+      <p class="modal-desc" data-i18n="phonePairDesc">Telefon kameranızı QR koda tutun. Kamera erişimi için güvenli HTTPS tünel adresi otomatik seçilir.</p>
+      <div id="qr-container" class="qr-box"></div>
+      <div class="pair-url-row">
+        <label for="pair-url-input" class="sr-only">Bağlantı adresi</label>
+        <input id="pair-url-input" type="text" readonly class="mono" />
+        <button type="button" id="btn-copy-url" class="btn primary sm" data-i18n="copyLink">Kopyala</button>
+      </div>
+      <div id="pair-alt-links" class="pair-alts"></div>
+    </div>
+  </div>
+
+  <!-- Processing Progress Overlay -->
+  <div id="modal-progress" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="prog-title" hidden>
+    <div class="modal-card compact">
+      <h2 id="prog-title" data-i18n="processingTitle">3D Rekonstrüksiyon İşleniyor</h2>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="prog-bar-wrap">
+        <div id="prog-bar" class="progress-fill" style="width: 4%"></div>
+      </div>
+      <p id="prog-stage" class="mono">Hazırlanıyor...</p>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

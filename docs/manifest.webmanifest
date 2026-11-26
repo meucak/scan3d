@@ -1,0 +1,17 @@
+{
+  "name": "Scan3D — Metric 3D Scanner Studio",
+  "short_name": "Scan3D",
+  "description": "Phone-camera 3D scanner exporting watertight STL, 3MF, OBJ, PLY, and GLB models.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#F4F3EF",
+  "theme_color": "#141517",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
