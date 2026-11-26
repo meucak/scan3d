@@ -1,22 +1,27 @@
-# Scan3D — Metric Phone-Camera 3D Scanner Studio
+# Scan3D v2.0 — Real AI 3D & COLMAP+OpenMVS Phone Scanner Studio
 
-Telefon kameranızla gerçek, **su geçirmez (watertight)** ve 3D baskıya hazır 3D taramalar üreten; **STL**, **3MF** (renkli), **OBJ**, **PLY** ve **GLB** formatlarında çıktı veren ultra optimize 3D tarayıcı stüdyosu.
+Telefon kameranızdan gerçek, **tam 360°**, **su geçirmez (watertight)** ve 3D baskıya hazır 3D taramalar üreten; **Binary STL**, renkli **ISO 3MF**, **OBJ**, **PLY** ve **PBR Dokulu GLB** çıktıları veren açık kaynak 3D tarayıcı stüdyosu.
 
-## Özellikler
+## 4 Gerçek Açık Kaynak 3D Motoru
 
-### 3 Gerçek 3D Rekonstrüksiyon Motoru
-1. **Anlık 3D (AI Derinlik V2 — Mat Gerekmez, ~0.5–2 sn):**
-   - `Depth Anything V2 Small (Quantized ONNX)` sinir ağı ile tek telefon fotoğrafından kenar koruyucu derinlik tahmini, otomatik ön plan ayrıştırma ve matematiksel olarak **%100 su geçirmez (0 açık kenar)** katı 3D model sentezi (`Düz Taban` veya `Simetrik Çift Yüz 3D`).
-2. **360° Serbest Tur (SIFT SfM + Sparse Bundle Adjustment + Depth-TSDF Füzyonu):**
-   - Nesne etrafında telefonla 360° dönülerek çekilen 8–24 kareden OpenCV SIFT + USAC_MAGSAC Essential Matrix + PnP + SciPy Seyrek Bundle Adjustment ile kamera pozları çözülür; her karenin derinlik haritası SfM noktalarına hizalanarak vektörize 3D TSDF hacminde birleştirilir ve Marching Cubes ile renkli kapalı 3D ağ çıkarılır.
-3. **Metrik Döner Tabla / Kalibrasyon Matı (ArUco ±1 mm Gerçek Ölçek):**
-   - Dahili 1:1 ölçekli A4 **12× ArUco 4×4 kalibrasyon matı** (`Scan3D_Metrik_Mat_A4_1to1.svg`) üzerinde 6-DoF milimetrik kamera pozu çözümü ve 3 aşamalı seyrek oktree Visual Hull oyma. Parlak, düz beyaz veya dokusuz parçalarda bile çalışır.
+1. **AI 3D Stüdyo — Tam 360° (1–4 Telefon Fotoğrafı: Ön / Arka / Sol / Sağ):**
+   - **Bulut SOTA GPU Havuzu (Otomatik Failover):** **Stable-X Hi3DGen** (normal köprülü ultra keskin geometri), **Tencent Hunyuan3D-2mv** (1–4 açı çoklu görünüm 360°), **Tencent Hunyuan3D-2.1 / 2** (PBR dokulu), **Microsoft TRELLIS.2 / TRELLIS** ve **VAST-AI TripoSG**.
+   - **%100 Yerel Sınırsız CPU Motoru (`TripoSR` — Stability AI / Tripo AI, MIT):** Bulut GPU kotası dolsa veya internet olmasa dahi Kasa CPU üzerinde `U2NetP / Silueta` AI arka plan temizleme + **TripoSR** DINO/Triplane 3D sinir ağı ile sınırsız tam 360° renkli 3D mesh üretir (boşta 5 dk sonra RAM'i otomatik serbest bırakır).
+   - İsteğe bağlı ücretsiz HuggingFace Token ayarı (`Telefon / Ayarlar` menüsü) ile TRELLIS.2 & Hunyuan3D-2.1 GPU kotası 10× artırılabilir.
 
-### 3D Stüdyo, Optimizasyon & Dışa Aktarma
-- **5 Endüstri Standardı Format:** Binary `.stl`, renkli ISO `.3mf`, `.obj`, binary `.ply` ve `.glb` (glTF 2.0).
-- **Aşırı Optimize Sıfır Bağımlılıklı Görüntüleyici:** WebGL2 + Yazılım Canvas 2D yedekli, boşta `%0.0` CPU/GPU on-demand çizim, SNORM16 normaller, 4096-üçgen frustum budama, 4 stüdyo materyali (Gerçek Renk, Stüdyo Kil, Alüminyum, Normal), gerçek zamanlı Z kesit düzlemi ve **2 noktalı kumpas kalibrasyonu**.
-- **HTTPS Telefon Eşleştirme:** Docker Compose içinde `cloudflare/cloudflared` tüneli + çevrimdışı SVG QR kodu ile Android/iOS tarayıcılarında ek kurulum olmadan doğrudan canlı arka kamera (`getUserMedia`) erişimi.
-- **7/24 Çevrimdışı PWA:** `docs/` klasörü GitHub Pages üzerinde sunucusuz Web Worker motoruyla bağımsız olarak da çalışır.
+2. **Pro C++ Fotogrametri (`COLMAP 4.3` + `OpenMVS 2.4` — %100 Yerel Kasa CPU):**
+   - **360° Telefon Videosu (MP4/MOV/WebM → otomatik en net anahtar kare çıkarımı)** veya **12–40 örtüşen fotoğraf** ile gerçek endüstriyel fotogrametri:
+   - `colmap feature_extractor` → `exhaustive_matcher` → `mapper` / `global_mapper` (GLOMAP) → `image_undistorter` → `OpenMVS InterfaceCOLMAP` → **`DensifyPointCloud`** (CPU PatchMatch MVS) → **`ReconstructMesh`** (Delaunay Graph-Cut) → **`RefineMesh`** (Fotometrik Keskinleştirme) → **`TextureMesh`** (Çoklu Açı UV Doku Atlası).
+
+3. **Metrik ArUco Döner Tabla (`±1 mm` Gerçek Ölçek):**
+   - Dahili 1:1 A4 **12× ArUco 4×4** kalibrasyon matı (`docs/Scan3D_Metrik_Mat_A4_1to1.svg`) + yerel **U2NetP AI Siluet Ayırma** + 3 aşamalı seyrek oktree Visual Hull oyma (parlak veya dokusuz parçalarda dahi gerçek milimetre ölçü verir).
+
+4. **2.5D Kabartma / Rölyef / Litofan (`Depth Anything V2 Small` ONNX):**
+   - Madalyon, kabartma, plaket ve litofan üretimi için su geçirmez katı rölyef sentezi.
+
+## Geometri & Optimizasyon
+- **C++ QEM Sadeleştirme (`fast-simplification`):** 1M+ üçgenlik AI/MVS ağlarını keskin kenarları ve UV renklerini koruyarak 40K–120K baskıya hazır üçgene indirir.
+- **Sıfır Bağımlılıklı WebGL2 + Yazılım 2D Stüdyo:** Boşta `%0.0` CPU/GPU on-demand çizim, SNORM16 normaller, 4096-üçgen frustum budama, 4 stüdyo materyali, Z kesit düzlemi, 2 noktalı kumpas kalibrasyonu, taban düzleme (`Z=0`) ve kayıpsız PBR `.GLB` + `.STL` / `.3MF` / `.OBJ` / `.PLY` ihracatı.
 
 ## Kurulum ve Çalıştırma (Docker)
 
@@ -24,21 +29,16 @@ Telefon kameranızla gerçek, **su geçirmez (watertight)** ve 3D baskıya hazı
 git clone https://github.com/meucak/scan3d.git
 cd scan3d
 
-# Depth Anything V2 Small (25 MB) quantized ONNX modelini indir
-mkdir -p models
-curl -fL -o models/depth_anything_v2_small_q.onnx \
-  "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
+# Gerekli açık kaynak model ağırlıklarını indir
+mkdir -p models/triposr
+curl -fL -o models/triposr/config.yaml "https://huggingface.co/stabilityai/TripoSR/resolve/main/config.yaml"
+curl -fL -o models/triposr/model.ckpt "https://huggingface.co/stabilityai/TripoSR/resolve/main/model.ckpt"
+curl -fL -o models/u2netp.onnx "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+curl -fL -o models/depth_anything_v2_small_q.onnx "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
 
-# Docker + HTTPS Cloudflare Quick Tunnel servisini başlat
+# Docker (COLMAP 4.3 + OpenMVS 2.4 + PyTorch CPU + Cloudflare HTTPS Tüneli)
 docker compose up -d --build
 ```
 
-- **Yerel Arayüz:** `http://127.0.0.1:8100`
-- **Telefon (HTTPS QR):** Sağ üstteki **Telefonu Bağla** butonuna tıklayıp QR kodu telefon kamerasıyla okutun.
-- **CLI Kısayolu:** `scan3d` (`scan3d urls`, `scan3d status`, `scan3d logs`, `scan3d restart`)
-- **7/24 Web / PWA:** `https://meucak.github.io/scan3d/`
-
-## Doğrulama ve Testler
-
-- `tests/test_engines.py`: Sentetik pin-hole kamera ground-truth ArUco mat testi (50×50×42 mm silindir), canlı ONNX Depth Anything V2 testi, 10 açılı 360° SIFT+TSDF testi ve 6 ihracat formatının ikili/XML doğrulaması.
-- `tests/e2e_verify.mjs`: Masaüstü (1440×900), Tablet (820×1180) ve Mobil Telefon (390×844) Chromium E2E, canlı sunucu tarama + 5 format indirme, güvenlik başlıkları ve `axe-core` WCAG AA (0 ihlal) testi.
+- **CLI Komutu (`Kasa` & `Toshi`):** `scan3d` (`scan3d urls`, `scan3d status`, `scan3d logs`, `scan3d restart`)
+- **Canlı Web / PWA:** `https://meucak.github.io/scan3d/`

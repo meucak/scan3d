@@ -1,4 +1,4 @@
-const CACHE = "scan3d-v1.0.0";
+const CACHE = "scan3d-v2.0.0";
 const ASSETS = [
   "./",
   "./index.html",

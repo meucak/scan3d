@@ -31,7 +31,7 @@
   --border: #2D323A;
   --border-strong: #434A56;
   --ink: #F2F3F5;
-  --ink-2: #A6ADB8;
+  --ink-2: #BCC3CE;
   --accent: #E8632C;
   --accent-hover: #F27541;
   --accent-ink: #111315;
@@ -199,6 +199,57 @@ body {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
+}
+.mode-strip-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+.ver-tag {
+  font-size: 0.68rem;
+  font-family: var(--font-mono);
+  background: var(--accent);
+  color: var(--accent-ink);
+  padding: 1px 6px;
+  border-radius: 6px;
+  vertical-align: middle;
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.check-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.video-chip {
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+  background: var(--ok-bg);
+  color: var(--ok);
+  padding: 6px 10px;
+  border-radius: 8px;
+  margin-bottom: 6px;
+}
+.modal-sep {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
+}
+.muted-txt { font-size: 0.74rem; color: var(--ink-2); }
+input[type="password"] {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
 }
 .mode-card {
   min-height: 56px;
@@ -708,6 +759,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .modal-card {
   width: 100%;
   max-width: 440px;
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 18px;
@@ -765,6 +818,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 
 @media (max-width: 899px) {
   .desktop-nav, .brand-sub, .hide-sm { display: none; }
+  .mode-strip-4 { grid-template-columns: repeat(2, 1fr); }
   .topbar { height: 54px; padding: 0 12px; }
   .status-pill { font-size: 0.7rem; padding: 4px 8px; }
 

@@ -1,7 +1,8 @@
 /**
- * Scan3D Main Application Controller
- * Connects Phone Camera Engine, Kasa Docker API + Offline Web Worker Fallback,
- * WebGL2/SW-2D 3D Viewport, Metric Caliper, and Scan Vault.
+ * Scan3D v2.0 Application Controller
+ * Real SOTA AI 3D (Hunyuan3D / TRELLIS.2 / Hi3DGen GPU + Unlimited Local TripoSR CPU),
+ * Real C++ COLMAP 4.3 + OpenMVS 2.4 Photogrammetry (Photos or 360° Phone Video),
+ * AI-Segmented Metric ArUco Turntable, and 2.5D Depth Relief.
  */
 import { createTranslator } from "./i18n.js";
 import { renderQrSvg } from "./qr.js";
@@ -10,25 +11,41 @@ import { CameraCaptureEngine, normalizeImageFile } from "./camera.js";
 
 const $ = (id) => document.getElementById(id);
 
+// Optional remote Kasa backend URL (allows GitHub Pages to pair cleanly with Kasa HTTPS Tunnel!)
+function resolveInitialApiBase() {
+  const qp = new URLSearchParams(window.location.search).get("server");
+  if (qp && /^https?:\/\//i.test(qp)) {
+    const clean = qp.replace(/\/+$/, "");
+    localStorage.setItem("scan3d_api_base", clean);
+    return clean;
+  }
+  const saved = (localStorage.getItem("scan3d_api_base") || "").replace(/\/+$/, "");
+  // If hosted on github.io, use saved Kasa URL if present; otherwise same-origin ""
+  if (window.location.hostname.endsWith("github.io")) return saved;
+  return "";
+}
+
 const state = {
   view: "scan",
-  mode: "instant",       // instant | orbit | turntable
+  mode: "ai3d",          // ai3d | photogrammetry | turntable | relief
   theme: localStorage.getItem("scan3d_theme") || "light",
   lang: localStorage.getItem("scan3d_lang") || "tr",
+  apiBase: resolveInitialApiBase(),
   backendOnline: false,
   serverInfo: null,
   frames: [],            // [{ blob, thumbUrl, width, height, angleDeg, sharpness, matInfo? }]
+  videoFile: null,       // Optional 360° walkaround video File for COLMAP+OpenMVS
   bgMatFile: null,
-  currentScanId: null,   // null if local/offline/imported mesh
+  currentScanId: null,
   currentMeta: null,
   currentMesh: null,
   caliperMeasuredMm: null,
   scans: [],
 };
 
+const apiUrl = (path) => `${state.apiBase}${path}`;
 const i18n = createTranslator(state.lang);
 
-// Dedicated Web Worker RPC bridge
 const worker = new Worker("./js/mesh_worker.js");
 let _rpcSeq = 1;
 const _rpcMap = new Map();
@@ -49,7 +66,7 @@ function workerCall(type, payload, transfer = []) {
 }
 
 let toastTimer = 0;
-function showToast(msg, ms = 3200) {
+function showToast(msg, ms = 3600) {
   const el = $("toast");
   el.textContent = msg;
   el.hidden = false;
@@ -57,7 +74,6 @@ function showToast(msg, ms = 3200) {
   toastTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
-// Viewport & Camera instances
 const viewport = new ScanViewport($("gl-canvas"), $("overlay-canvas"), {
   onCaliperUpdate(distMm, count) {
     state.caliperMeasuredMm = distMm;
@@ -92,7 +108,6 @@ const camera = new CameraCaptureEngine($("camera-video"), {
   },
 });
 
-// Build 24-sector SVG 360° angular guidance ring
 function initCoverageRing() {
   const svg = $("coverage-ring");
   const segs = [];
@@ -108,8 +123,8 @@ function initCoverageRing() {
 }
 
 function updateCoverageRing(activeSector, capturedSet) {
-  const show = state.mode !== "instant";
-  $("coverage-ring").style.opacity = show ? "0.9" : "0.25";
+  const show = state.mode === "photogrammetry" || state.mode === "turntable";
+  $("coverage-ring").style.opacity = show ? "0.9" : "0.22";
   for (let i = 0; i < 24; i++) {
     const el = document.getElementById(`ring-seg-${i}`);
     if (!el) continue;
@@ -134,7 +149,7 @@ function applyI18n() {
   });
   $("scan-name").placeholder = i18n.t("scanNamePlaceholder");
   $("btn-lang").textContent = i18n.lang === "tr" ? "EN" : "TR";
-  updateModeHint();
+  updateModeUI();
   updateBackendBadge();
 }
 
@@ -153,21 +168,39 @@ function switchView(name) {
   }
 }
 
-function updateModeHint() {
-  const map = { instant: "modeInstantHint", orbit: "modeOrbitHint", turntable: "modeTurntableHint" };
-  $("mode-hint").textContent = i18n.t(map[state.mode]);
-  $("instant-only-fields").hidden = state.mode !== "instant";
+function updateModeUI() {
+  const hints = {
+    ai3d: "modeAi3dHint",
+    photogrammetry: "modePhotogrammetryHint",
+    turntable: "modeTurntableHint",
+    relief: "modeReliefHint",
+  };
+  $("mode-hint").textContent = i18n.t(hints[state.mode]);
+  $("ai3d-only-fields").hidden = state.mode !== "ai3d";
+  $("mvs-only-fields").hidden = state.mode !== "photogrammetry";
   $("turntable-only-fields").hidden = state.mode !== "turntable";
+  $("relief-only-fields").hidden = state.mode !== "relief";
   $("field-target-size").hidden = state.mode === "turntable";
   $("hud-mat-status").hidden = state.mode !== "turntable";
+  $("btn-video-pick").hidden = state.mode !== "photogrammetry";
+  $("strip-video-btn").hidden = state.mode !== "photogrammetry";
+  $("btn-auto-cap").hidden = state.mode === "relief";
   updateCoverageRing(null, camera.capturedSectors);
+  renderFilmstrip();
 }
 
 function updateBackendBadge() {
   const pill = $("backend-pill");
   const txt = $("backend-pill-text");
   pill.classList.toggle("online", state.backendOnline);
-  txt.textContent = state.backendOnline ? i18n.t("backendOnline") : i18n.t("backendOffline");
+  if (state.backendOnline && state.serverInfo) {
+    const caps = [];
+    if (state.serverInfo.triposr_ready) caps.push("TripoSR");
+    if (state.serverInfo.colmap_openmvs_ready) caps.push("COLMAP");
+    txt.textContent = caps.length ? `Kasa (${caps.join("+")})` : i18n.t("backendOnline");
+  } else {
+    txt.textContent = i18n.t("backendOffline");
+  }
   $("vp-renderer-tag").textContent = viewport.backendType === "webgl2" ? "WebGL2" : "SW-2D";
 }
 
@@ -177,12 +210,23 @@ function syncAutoCapBtn() {
   btn.querySelector("span").textContent = camera.autoCapture ? i18n.t("autoCaptureOn") : i18n.t("autoCaptureOff");
 }
 
+const AI_ANGLE_TAGS = ["Ön", "Arka", "Sol", "Sağ"];
+
 function renderFilmstrip() {
   const list = $("filmstrip-list");
-  $("strip-count").textContent = String(state.frames.length);
+  const hasInput = state.frames.length > 0 || (state.mode === "photogrammetry" && !!state.videoFile);
+  $("strip-count").textContent = state.videoFile ? `${state.frames.length} + 1 video` : String(state.frames.length);
   $("val-frames").textContent = String(state.frames.length);
-  $("btn-clear-frames").disabled = state.frames.length === 0;
-  $("btn-build-3d").disabled = state.frames.length === 0;
+  $("btn-clear-frames").disabled = !hasInput;
+  $("btn-build-3d").disabled = !hasInput;
+
+  const vBadge = $("video-badge");
+  if (state.videoFile) {
+    vBadge.hidden = false;
+    vBadge.textContent = `🎥 360° Video hazır: ${state.videoFile.name} (${(state.videoFile.size / 1048576).toFixed(1)} MB)`;
+  } else {
+    vBadge.hidden = true;
+  }
 
   list.innerHTML = "";
   state.frames.forEach((fr, idx) => {
@@ -196,7 +240,8 @@ function renderFilmstrip() {
 
     const tag = document.createElement("span");
     tag.className = "thumb-tag";
-    if (fr.matInfo && fr.matInfo.detected) tag.textContent = `${Math.round(fr.matInfo.azimuth_deg)}° ✓`;
+    if (state.mode === "ai3d" && idx < 4) tag.textContent = AI_ANGLE_TAGS[idx];
+    else if (fr.matInfo && fr.matInfo.detected) tag.textContent = `${Math.round(fr.matInfo.azimuth_deg)}° ✓`;
     else if (fr.angleDeg !== null && fr.angleDeg !== undefined) tag.textContent = `${Math.round(fr.angleDeg)}°`;
     else tag.textContent = `#${idx + 1}`;
     item.appendChild(tag);
@@ -222,9 +267,9 @@ async function handleStartCamera() {
     $("vf-idle").hidden = true;
     $("vf-controls").hidden = false;
     $("btn-torch").hidden = !caps.torch;
-    $("btn-auto-cap").hidden = state.mode === "instant";
+    $("btn-auto-cap").hidden = state.mode === "relief";
   } catch (_) {
-    showToast(i18n.t("cameraDenied"), 5200);
+    showToast(i18n.t("cameraDenied"), 5500);
     $("vf-idle-msg").textContent = i18n.t("cameraDenied");
   }
 }
@@ -243,20 +288,22 @@ async function handleCaptureFrame() {
     setTimeout(() => flash.classList.remove("pop"), 120);
 
     const fr = await camera.captureFrame(1280);
-    if (state.mode === "instant") {
-      // Instant mode keeps latest shot clean (or user can snap again to replace)
+    if (state.mode === "relief") {
       state.frames.forEach((old) => URL.revokeObjectURL(old.thumbUrl));
       state.frames = [fr];
+    } else if (state.mode === "ai3d" && state.frames.length >= 4) {
+      URL.revokeObjectURL(state.frames[0].thumbUrl);
+      state.frames.shift();
+      state.frames.push(fr);
     } else {
       state.frames.push(fr);
     }
     renderFilmstrip();
 
-    // In Turntable mode with live Kasa backend, check ArUco pose immediately
     if (state.mode === "turntable" && state.backendOnline) {
       const fd = new FormData();
       fd.append("file", fr.blob, "pose.jpg");
-      fetch("./api/pose/check", { method: "POST", body: fd })
+      fetch(apiUrl("/api/pose/check"), { method: "POST", body: fd })
         .then((r) => r.json())
         .then((res) => {
           fr.matInfo = res;
@@ -283,7 +330,7 @@ async function handleImportImages(fileList) {
   for (const f of files) {
     try {
       const norm = await normalizeImageFile(f, 1280);
-      if (state.mode === "instant" && files.length === 1) {
+      if (state.mode === "relief" && files.length === 1) {
         state.frames.forEach((old) => URL.revokeObjectURL(old.thumbUrl));
         state.frames = [norm];
       } else {
@@ -304,34 +351,41 @@ function showProgress(show, pct = 4, stage = "") {
 }
 
 async function handleBuild3D() {
-  if (!state.frames.length) return;
-  if (state.mode === "orbit" && state.frames.length < 3) {
-    showToast(i18n.t("needMoreOrbit"), 3500);
+  if (!state.frames.length && !state.videoFile) return;
+
+  if (!state.backendOnline) {
+    showToast(i18n.t("needBackend"), 5000);
+    openPairModal();
+    return;
+  }
+
+  if (state.mode === "photogrammetry" && !state.videoFile && state.frames.length < 5) {
+    showToast(i18n.t("needMoreMvs"), 4000);
     return;
   }
   if (state.mode === "turntable" && state.frames.length < 4) {
-    showToast(i18n.t("needMoreMat"), 3500);
+    showToast(i18n.t("needMoreMat"), 4000);
     return;
   }
 
   handleStopCamera();
-
-  if (state.backendOnline) {
-    await runServerReconstruction();
-  } else {
-    await runOfflineBrowserReconstruction();
-  }
+  await runServerReconstruction();
 }
 
 async function runServerReconstruction() {
-  showProgress(true, 6, "Fotoğraflar Kasa motoruna aktarılıyor...");
+  showProgress(true, 6, "Veriler Kasa 3D motoruna yükleniyor...");
   try {
     const fd = new FormData();
-    state.frames.forEach((fr, i) => fd.append("files", fr.blob, `frame_${String(i).padStart(3, "0")}.jpg`));
+    if (state.videoFile && state.mode === "photogrammetry") {
+      fd.append("video", state.videoFile, state.videoFile.name || "scan360.mp4");
+    } else {
+      state.frames.forEach((fr, i) => fd.append("files", fr.blob, `frame_${String(i).padStart(3, "0")}.jpg`));
+    }
     if (state.bgMatFile && state.mode === "turntable") {
       fd.append("bg_file", state.bgMatFile, "bg_mat.jpg");
     }
     fd.append("mode", state.mode);
+    fd.append("ai_provider", $("opt-ai-provider").value);
     fd.append("name", $("scan-name").value.trim());
     fd.append("quality", $("opt-quality").value);
     fd.append("target_size_mm", $("opt-size").value);
@@ -339,27 +393,28 @@ async function runServerReconstruction() {
     fd.append("base_thickness_mm", $("opt-base").value);
     fd.append("solid_mode", $("opt-solid").value);
     fd.append("mask_mode", $("opt-mask").value);
+    fd.append("mask_bg", $("opt-mask-bg").checked ? "1" : "0");
     fd.append("smooth_iters", $("opt-smooth").value);
     fd.append("angles_json", JSON.stringify(state.frames.map((f) => f.angleDeg ?? null)));
 
-    const res = await fetch("./api/scans", { method: "POST", body: fd });
+    const res = await fetch(apiUrl("/api/scans"), { method: "POST", body: fd });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
       throw new Error(err.detail || "Sunucu hatası");
     }
     const { job_id } = await res.json();
 
-    // Poll job progress cleanly
     while (true) {
-      await new Promise((r) => setTimeout(r, 450));
-      const jr = await fetch(`./api/jobs/${job_id}`);
+      await new Promise((r) => setTimeout(r, 650));
+      const jr = await fetch(apiUrl(`/api/jobs/${job_id}`));
       const job = await jr.json();
       showProgress(true, job.progress || 10, job.stage || "İşleniyor...");
       if (job.status === "done") {
         await loadServerScan(job.scan_id, job.meta);
         showProgress(false);
         switchView("studio");
-        showToast(i18n.t("savedToVault"));
+        const eng = job.meta?.engine_meta?.provider || job.meta?.engine_meta?.model || job.meta?.engine_meta?.engine || "Scan3D";
+        showToast(`${i18n.t("savedToVault")} (${eng} • ${job.meta?.elapsed_sec || 0} sn)`, 4500);
         refreshVault();
         return;
       }
@@ -369,61 +424,14 @@ async function runServerReconstruction() {
     }
   } catch (err) {
     showProgress(false);
-    showToast(`Hata: ${err.message}`, 5000);
-  }
-}
-
-async function runOfflineBrowserReconstruction() {
-  showProgress(true, 22, "Çevrimdışı tarayıcı motoru çalışıyor...");
-  try {
-    const fr = state.frames[0];
-    const url = URL.createObjectURL(fr.blob);
-    const img = await new Promise((res, rej) => {
-      const el = new Image();
-      el.onload = () => res(el);
-      el.onerror = rej;
-      el.src = url;
-    });
-    URL.revokeObjectURL(url);
-
-    const gridMax = $("opt-quality").value === "high" ? 160 : ($("opt-quality").value === "fast" ? 96 : 128);
-    const s = gridMax / Math.max(img.naturalWidth, img.naturalHeight);
-    const w = Math.max(24, Math.round(img.naturalWidth * s));
-    const h = Math.max(24, Math.round(img.naturalHeight * s));
-    const c = document.createElement("canvas");
-    c.width = w; c.height = h;
-    const ctx = c.getContext("2d");
-    ctx.drawImage(img, 0, 0, w, h);
-    const rgba = ctx.getImageData(0, 0, w, h).data;
-
-    showProgress(true, 62, "Su geçirmez 3D ağ örülüyor...");
-    const mesh = await workerCall("offline_scan", {
-      rgba: rgba.buffer,
-      w,
-      h,
-      opts: {
-        targetSizeMm: parseFloat($("opt-size").value),
-        depthScaleMm: parseFloat($("opt-depth").value),
-        baseThicknessMm: parseFloat($("opt-base").value),
-        solidMode: $("opt-solid").value,
-        maskMode: $("opt-mask").value,
-      },
-    }, [rgba.buffer]);
-
-    const name = $("scan-name").value.trim() || "Yerel 3D Tarama";
-    loadLocalMesh(mesh, name);
-    showProgress(false);
-    switchView("studio");
-  } catch (err) {
-    showProgress(false);
-    showToast(`Hata: ${err.message}`, 4500);
+    showToast(`Hata: ${err.message}`, 6000);
   }
 }
 
 async function loadServerScan(scanId, preMeta = null) {
-  const meta = preMeta || await (await fetch(`./api/scans/${scanId}`)).json();
+  const meta = preMeta || await (await fetch(apiUrl(`/api/scans/${scanId}`))).json();
   const rev = meta.revision || 1;
-  const binRes = await fetch(`./api/scans/${scanId}/preview.sc3d?r=${rev}`);
+  const binRes = await fetch(apiUrl(`/api/scans/${scanId}/preview.sc3d?r=${rev}`));
   if (!binRes.ok) throw new Error("Mesh indirilemedi");
   const buf = await binRes.arrayBuffer();
   const mesh = await workerCall("parse_sc3d", { buffer: buf }, [buf]);
@@ -432,7 +440,7 @@ async function loadServerScan(scanId, preMeta = null) {
   state.currentMeta = meta;
   state.currentMesh = mesh;
   viewport.setMesh(mesh, meta.camera_poses || []);
-  updateStudioMetaUI(meta.name, meta.stats);
+  updateStudioMetaUI(meta.name, meta.stats, meta.engine_meta);
 }
 
 function loadLocalMesh(mesh, name) {
@@ -440,11 +448,20 @@ function loadLocalMesh(mesh, name) {
   state.currentMesh = mesh;
   state.currentMeta = { name, stats: mesh.stats, camera_poses: [] };
   viewport.setMesh(mesh, []);
-  updateStudioMetaUI(name, mesh.stats);
+  updateStudioMetaUI(name, mesh.stats, null);
 }
 
-function updateStudioMetaUI(name, stats) {
+function updateStudioMetaUI(name, stats, engMeta) {
   $("vp-model-name").textContent = name || "Scan3D";
+  const engTag = $("vp-engine-tag");
+  const engLabel = engMeta && (engMeta.provider || engMeta.model || engMeta.engine);
+  if (engLabel) {
+    engTag.textContent = engLabel;
+    engTag.hidden = false;
+  } else {
+    engTag.hidden = true;
+  }
+
   const wt = $("vp-watertight");
   wt.hidden = false;
   wt.className = `badge ${stats.watertight ? "ok" : "warn"}`;
@@ -466,7 +483,7 @@ async function handleExport(fmt) {
 
   if (state.currentScanId && state.backendOnline) {
     const a = document.createElement("a");
-    a.href = `./api/scans/${state.currentScanId}/export/${fmt}`;
+    a.href = apiUrl(`/api/scans/${state.currentScanId}/export/${fmt}`);
     a.download = `${safeName}.${fmt}`;
     document.body.appendChild(a);
     a.click();
@@ -475,13 +492,8 @@ async function handleExport(fmt) {
     return;
   }
 
-  // Client-side Worker export (works 100% offline / GitHub Pages!)
   try {
-    const res = await workerCall("export", {
-      mesh: state.currentMesh,
-      fmt,
-      name: safeName,
-    });
+    const res = await workerCall("export", { mesh: state.currentMesh, fmt, name: safeName });
     const blob = new Blob([res.bytes], { type: res.mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -499,7 +511,6 @@ async function handleExport(fmt) {
 
 async function handleServerEdit(payload) {
   if (!state.currentScanId || !state.backendOnline) {
-    // Local rescale fallback for offline meshes
     if (payload.action === "rescale" && payload.scale_factor && state.currentMesh) {
       const s = payload.scale_factor;
       const pos = state.currentMesh.positions;
@@ -508,17 +519,17 @@ async function handleServerEdit(payload) {
       state.currentMeta.stats.bbox_mm = b.map((v) => +(v * s).toFixed(2));
       state.currentMeta.stats.volume_cm3 = +(state.currentMeta.stats.volume_cm3 * s * s * s).toFixed(2);
       viewport.setMesh(state.currentMesh, []);
-      updateStudioMetaUI(state.currentMeta.name, state.currentMeta.stats);
+      updateStudioMetaUI(state.currentMeta.name, state.currentMeta.stats, null);
       showToast("Model yeniden ölçeklendi");
       return;
     }
-    showToast("Bu düzenleme Kasa sunucusu bağlantısı gerektirir.");
+    showToast(i18n.t("needBackend"));
     return;
   }
 
   try {
-    showProgress(true, 45, "Geometri güncelleniyor...");
-    const res = await fetch(`./api/scans/${state.currentScanId}/edit`, {
+    showProgress(true, 45, "Geometri işleniyor...");
+    const res = await fetch(apiUrl(`/api/scans/${state.currentScanId}/edit`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -541,7 +552,7 @@ async function refreshVault() {
     return;
   }
   try {
-    const res = await fetch("./api/scans");
+    const res = await fetch(apiUrl("/api/scans"));
     const data = await res.json();
     state.scans = data.scans || [];
     const badge = $("vault-badge");
@@ -556,17 +567,20 @@ async function refreshVault() {
       const card = document.createElement("article");
       card.className = "vault-card";
       const [w, d, h] = (sc.stats && sc.stats.bbox_mm) || [0, 0, 0];
+      const engName = (sc.engine_meta && (sc.engine_meta.provider || sc.engine_meta.model || sc.engine_meta.engine)) || sc.mode;
       card.innerHTML = `
         <div class="vault-thumb">
-          ${sc.has_thumb ? `<img src="./api/scans/${sc.id}/thumb.jpg" alt="${escapeHtml(sc.name)}" loading="lazy" />` : `<span class="mono">3D</span>`}
+          ${sc.has_thumb ? `<img src="${apiUrl(`/api/scans/${sc.id}/thumb.jpg`)}" alt="${escapeHtml(sc.name)}" loading="lazy" />` : `<span class="mono">3D</span>`}
         </div>
         <div class="vault-body">
           <h3>${escapeHtml(sc.name)}</h3>
           <div class="vault-meta">${w.toFixed(0)}×${d.toFixed(0)}×${h.toFixed(0)} mm • ${(sc.stats?.faces || 0).toLocaleString()} Δ</div>
+          <div class="vault-meta">${escapeHtml(engName)}</div>
           <div class="vault-actions">
             <button type="button" class="btn primary sm" data-open="${sc.id}">${i18n.t("openScan")}</button>
-            <a class="btn secondary sm" href="./api/scans/${sc.id}/export/stl" download>STL</a>
-            <a class="btn secondary sm" href="./api/scans/${sc.id}/export/3mf" download>3MF</a>
+            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/stl`)}" download>STL</a>
+            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/3mf`)}" download>3MF</a>
+            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/glb`)}" download>GLB</a>
             <button type="button" class="btn ghost sm" data-del="${sc.id}">${i18n.t("deleteScan")}</button>
           </div>
         </div>
@@ -577,7 +591,7 @@ async function refreshVault() {
       };
       card.querySelector(`[data-del="${sc.id}"]`).onclick = async () => {
         if (!confirm(i18n.t("confirmDelete"))) return;
-        await fetch(`./api/scans/${sc.id}`, { method: "DELETE" });
+        await fetch(apiUrl(`/api/scans/${sc.id}`), { method: "DELETE" });
         refreshVault();
       };
       grid.appendChild(card);
@@ -601,20 +615,32 @@ async function openPairModal() {
     window.location.href;
 
   $("pair-url-input").value = targetUrl;
-  $("qr-container").innerHTML = renderQrSvg(targetUrl, 224);
+  $("qr-container").innerHTML = renderQrSvg(targetUrl, 212);
+  $("input-api-base").value = state.apiBase || (info && info.tunnel_url) || "";
 
   const alts = [];
   if (info && info.tunnel_url) alts.push(`HTTPS Tünel: ${info.tunnel_url}`);
   else if (state.backendOnline) alts.push(i18n.t("tunnelPending"));
   if (info && info.lan_url) alts.push(`Yerel Ağ (LAN): ${info.lan_url}`);
   if (info && info.tailscale_url) alts.push(`Tailscale: ${info.tailscale_url}`);
-  if (info && info.pages_url) alts.push(`7/24 PWA: ${info.pages_url}`);
+  if (info && info.pages_url) alts.push(`GitHub Pages: ${info.pages_url}`);
   $("pair-alt-links").innerHTML = alts.map((t) => `<span>${escapeHtml(t)}</span>`).join("");
+
+  if (state.backendOnline) {
+    try {
+      const sr = await (await fetch(apiUrl("/api/settings"))).json();
+      $("hf-token-status").textContent = sr.has_hf_token
+        ? `✓ HF Token kayıtlı (${sr.hf_token_hint})`
+        : "Kayıtlı token yok (Anonim GPU + Sınırsız Yerel TripoSR aktif)";
+    } catch (_) {}
+  } else {
+    $("hf-token-status").textContent = "Önce Kasa sunucusuna bağlanın.";
+  }
 }
 
 async function checkBackendHealth() {
   try {
-    const res = await fetch("./api/health", { cache: "no-store" });
+    const res = await fetch(apiUrl("/api/health"), { cache: "no-store" });
     if (res.ok) {
       const data = await res.json();
       if (data && data.ok) {
@@ -637,12 +663,10 @@ async function loadDemoModel() {
 }
 
 function bindEvents() {
-  // Navigation tabs (desktop + mobile)
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
   });
 
-  // Mode cards
   document.querySelectorAll(".mode-card").forEach((card) => {
     card.addEventListener("click", () => {
       state.mode = card.getAttribute("data-mode");
@@ -651,12 +675,10 @@ function bindEvents() {
         c.classList.toggle("active", on);
         c.setAttribute("aria-checked", String(on));
       });
-      $("btn-auto-cap").hidden = state.mode === "instant";
-      updateModeHint();
+      updateModeUI();
     });
   });
 
-  // Theme & language
   $("btn-theme").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
   $("btn-lang").addEventListener("click", () => {
     state.lang = state.lang === "tr" ? "en" : "tr";
@@ -665,7 +687,6 @@ function bindEvents() {
     applyI18n();
   });
 
-  // Camera controls
   $("btn-start-cam").addEventListener("click", handleStartCamera);
   $("btn-stop-cam").addEventListener("click", handleStopCamera);
   $("btn-shutter").addEventListener("click", handleCaptureFrame);
@@ -679,13 +700,21 @@ function bindEvents() {
     syncAutoCapBtn();
   });
 
-  // File inputs
   $("input-gallery").addEventListener("change", (e) => {
     handleImportImages(e.target.files);
     e.target.value = "";
   });
   $("input-native-cam").addEventListener("change", (e) => {
     handleImportImages(e.target.files);
+    e.target.value = "";
+  });
+  $("input-video").addEventListener("change", (e) => {
+    const f = e.target.files[0];
+    if (f) {
+      state.videoFile = f;
+      renderFilmstrip();
+      showToast(`360° Video seçildi: ${f.name}`);
+    }
     e.target.value = "";
   });
   $("input-bg-mat").addEventListener("change", (e) => {
@@ -712,25 +741,23 @@ function bindEvents() {
   $("btn-clear-frames").addEventListener("click", () => {
     state.frames.forEach((f) => URL.revokeObjectURL(f.thumbUrl));
     state.frames = [];
+    state.videoFile = null;
     camera.resetSectors();
     updateCoverageRing(null, camera.capturedSectors);
     renderFilmstrip();
   });
 
-  // Parameter sliders output mirrors
   $("opt-size").addEventListener("input", (e) => { $("out-size").textContent = `${e.target.value} mm`; });
   $("opt-depth").addEventListener("input", (e) => { $("out-depth").textContent = `${e.target.value} mm`; });
   $("opt-base").addEventListener("input", (e) => { $("out-base").textContent = `${e.target.value} mm`; });
   $("opt-smooth").addEventListener("input", (e) => { $("out-smooth").textContent = e.target.value; });
 
-  // Build 3D & Demo
   $("btn-build-3d").addEventListener("click", handleBuild3D);
   $("btn-load-demo").addEventListener("click", loadDemoModel);
   $("btn-vault-start").addEventListener("click", () => switchView("scan"));
   $("btn-refresh-vault").addEventListener("click", refreshVault);
   $("btn-preview-mat").addEventListener("click", () => window.open("./Scan3D_Metrik_Mat_A4_1to1.svg", "_blank", "noopener"));
 
-  // Viewport material & inspection tools
   document.querySelectorAll("[data-mat]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-mat]").forEach((b) => b.classList.remove("active"));
@@ -762,7 +789,6 @@ function bindEvents() {
     viewport.setSliceRatio(pct / 100);
   });
 
-  // Metric Caliper Rescale & Base Trim & Smooth
   $("btn-caliper-apply").addEventListener("click", () => {
     const target = parseFloat($("caliper-real-mm").value);
     if (!target || !state.caliperMeasuredMm || state.caliperMeasuredMm <= 0.01) return;
@@ -774,13 +800,13 @@ function bindEvents() {
     if (cut > 0) handleServerEdit({ action: "trim_base", cut_height_mm: cut });
   });
   $("btn-smooth-mesh").addEventListener("click", () => handleServerEdit({ action: "smooth", iterations: 4 }));
+  $("btn-decimate-mesh").addEventListener("click", () => handleServerEdit({ action: "decimate", max_faces: 40000 }));
 
-  // Exports
   document.querySelectorAll("[data-export]").forEach((btn) => {
     btn.addEventListener("click", () => handleExport(btn.getAttribute("data-export")));
   });
 
-  // Phone QR Modal
+  // Phone Pairing + Server URL + HF Token Settings
   $("btn-pair-phone").addEventListener("click", openPairModal);
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => { $(btn.getAttribute("data-close")).hidden = true; });
@@ -795,13 +821,37 @@ function bindEvents() {
       showToast(i18n.t("copied"));
     }
   });
+  $("btn-save-server").addEventListener("click", async () => {
+    const val = $("input-api-base").value.trim().replace(/\/+$/, "");
+    state.apiBase = val;
+    localStorage.setItem("scan3d_api_base", val);
+    const ok = await checkBackendHealth();
+    showToast(ok ? "Kasa sunucusuna bağlanıldı!" : "Sunucuya erişilemedi (adresi kontrol edin)");
+    if (ok) refreshVault();
+  });
+  $("btn-save-token").addEventListener("click", async () => {
+    if (!state.backendOnline) { showToast(i18n.t("needBackend")); return; }
+    const tok = $("input-hf-token").value.trim();
+    const res = await fetch(apiUrl("/api/settings"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hf_token: tok }),
+    });
+    if (res.ok) {
+      const sr = await res.json();
+      $("input-hf-token").value = "";
+      $("hf-token-status").textContent = sr.has_hf_token
+        ? `✓ HF Token kayıtlı (${sr.hf_token_hint})`
+        : "Token temizlendi";
+      showToast(i18n.t("settingsSaved"));
+    }
+  });
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") $("modal-pair").hidden = true;
   });
   window.addEventListener("resize", () => viewport.resize());
 }
 
-// Boot
 async function init() {
   initCoverageRing();
   applyTheme(state.theme);
@@ -818,15 +868,14 @@ async function init() {
     if (state.scans.length > 0) {
       await loadServerScan(state.scans[0].id, state.scans[0]).catch(() => loadDemoModel());
     } else {
-      await loadDemoModel();
-      switchView("scan");
+      const mesh = await workerCall("demo_mesh", {});
+      loadLocalMesh(mesh, state.lang === "tr" ? "Örnek Seramik Vazo (68 mm)" : "Sample Ceramic Vessel (68 mm)");
     }
   } else {
-    // Load procedural calibration vessel into Studio so viewport is ready immediately
     const mesh = await workerCall("demo_mesh", {});
     loadLocalMesh(mesh, state.lang === "tr" ? "Örnek Seramik Vazo (68 mm)" : "Sample Ceramic Vessel (68 mm)");
-    switchView("scan");
   }
+  switchView("scan");
 }
 
 init();

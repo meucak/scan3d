@@ -474,3 +474,134 @@ def analyze_mesh(mesh: MeshData) -> Dict:
         "est_pla_grams": round(float(est_pla_g), 1),
         "has_colors": bool(mesh.colors is not None and len(mesh.colors) == len(v)),
     }
+
+
+def qem_simplify_mesh(mesh: MeshData, target_faces: int = 85000) -> MeshData:
+    """
+    Edge-preserving C++ Quadric Error Metric (Garland-Heckbert) simplification via fast_simplification.
+    Preserves crisp geometric edges while transferring exact RGB vertex colors via KDTree!
+    """
+    if len(mesh.faces) <= target_faces or len(mesh.vertices) < 100:
+        return mesh
+    try:
+        import fast_simplification
+        from scipy.spatial import cKDTree
+
+        ratio = max(0.05, min(0.95, 1.0 - float(target_faces) / float(len(mesh.faces))))
+        v_out, f_out = fast_simplification.simplify(
+            mesh.vertices.astype(np.float32),
+            mesh.faces.astype(np.int32),
+            target_reduction=ratio,
+            agg=7,
+        )
+        v_out = np.asarray(v_out, dtype=np.float32)
+        f_out = np.asarray(f_out, dtype=np.int32)
+
+        c_out = None
+        if mesh.colors is not None and len(mesh.colors) == len(mesh.vertices) and len(v_out) > 0:
+            tree = cKDTree(mesh.vertices)
+            _, nn = tree.query(v_out, k=1)
+            c_out = mesh.colors[nn].astype(np.uint8)
+
+        out = MeshData(v_out, f_out, c_out, mesh.camera_poses, mesh.metadata)
+        out = remove_degenerate_and_unused(out)
+        out = ensure_outward_winding(out)
+        return out
+    except Exception:
+        return decimate_vertex_clustering(mesh, max_faces=target_faces)
+
+
+def load_external_mesh(
+    filepath: str,
+    target_max_mm: float = 100.0,
+    max_faces: int = 95000,
+    y_up_to_z_up: bool = True,
+    keep_main_component: bool = True,
+    close_holes: bool = True,
+) -> Tuple[MeshData, Optional[bytes]]:
+    """
+    Load a GLB / OBJ / PLY / STL produced by SOTA engines (Hi3DGen, Hunyuan3D, TRELLIS, OpenMVS),
+    bake high-resolution UV texture maps onto vertex RGB colors, preserve original textured GLB,
+    simplify with C++ QEM if huge, close open holes, seat on Z=0, and scale cleanly in mm!
+    """
+    import trimesh
+
+    loaded = trimesh.load(filepath, process=False)
+    orig_glb_bytes: Optional[bytes] = None
+    if str(filepath).lower().endswith(".glb"):
+        try:
+            with open(filepath, "rb") as fh:
+                orig_glb_bytes = fh.read()
+        except Exception:
+            orig_glb_bytes = None
+
+    if isinstance(loaded, trimesh.Scene):
+        # Dump all scene sub-meshes with exact world transforms applied
+        geoms = loaded.dump(concatenate=False)
+        if not geoms:
+            raise ValueError("Yüklenen 3D sahnede geometri bulunamadı.")
+        # Bake UV textures on each sub-mesh BEFORE concatenating!
+        baked = []
+        for g in geoms:
+            if not isinstance(g, trimesh.Trimesh) or len(g.faces) == 0:
+                continue
+            try:
+                if hasattr(g.visual, "to_color"):
+                    g.visual = g.visual.to_color()
+            except Exception:
+                pass
+            baked.append(g)
+        if not baked:
+            raise ValueError("Geçerli 3D mesh bulunamadı.")
+        tm = trimesh.util.concatenate(baked) if len(baked) > 1 else baked[0]
+        if orig_glb_bytes is None:
+            try:
+                orig_glb_bytes = loaded.export(file_type="glb")
+            except Exception:
+                orig_glb_bytes = None
+    else:
+        tm = loaded
+        if orig_glb_bytes is None:
+            try:
+                orig_glb_bytes = tm.export(file_type="glb")
+            except Exception:
+                orig_glb_bytes = None
+        try:
+            if hasattr(tm.visual, "to_color"):
+                tm.visual = tm.visual.to_color()
+        except Exception:
+            pass
+
+    verts = np.asarray(tm.vertices, dtype=np.float32)
+    faces = np.asarray(tm.faces, dtype=np.int32)
+    if len(verts) < 4 or len(faces) < 4:
+        raise ValueError("3D mesh çok küçük veya boş.")
+
+    colors = None
+    if hasattr(tm.visual, "vertex_colors") and tm.visual.vertex_colors is not None:
+        vc = np.asarray(tm.visual.vertex_colors)
+        if len(vc) == len(verts):
+            if vc.dtype.kind == "f":
+                vc = np.clip(np.round(vc * 255.0), 0, 255).astype(np.uint8)
+            colors = vc[:, :3].astype(np.uint8)
+
+    if y_up_to_z_up:
+        # glTF Y-up -> 3D Printing Z-up: (x, y, z)_gltf -> (x, -z, y)_zup
+        v_z = np.empty_like(verts)
+        v_z[:, 0] = verts[:, 0]
+        v_z[:, 1] = -verts[:, 2]
+        v_z[:, 2] = verts[:, 1]
+        verts = v_z
+
+    mesh = MeshData(vertices=verts, faces=faces, colors=colors)
+    mesh = remove_degenerate_and_unused(mesh)
+    if keep_main_component:
+        mesh = keep_largest_component(mesh)
+    if len(mesh.faces) > max_faces:
+        mesh = qem_simplify_mesh(mesh, target_faces=max_faces)
+    if close_holes:
+        mesh = close_open_boundary_loops(mesh)
+    mesh = ensure_outward_winding(mesh)
+    mesh = rescale_mesh(mesh, target_max_mm=target_max_mm)
+    mesh = center_and_seat_on_bed(mesh)
+    return mesh, orig_glb_bytes

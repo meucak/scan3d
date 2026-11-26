@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#141517" />
-  <meta name="description" content="Scan3D — Telefon kamerasıyla gerçek 3D tarama ve su geçirmez STL, 3MF, OBJ, PLY, GLB dışa aktarımı." />
-  <title>Scan3D — Metrik 3D Tarayıcı Stüdyosu</title>
+  <meta name="description" content="Scan3D v2 — Hunyuan3D, TRELLIS.2, Hi3DGen, Yerel TripoSR ve C++ COLMAP+OpenMVS ile telefon kamerasından gerçek 3D tarama (STL, 3MF, OBJ, PLY, GLB)." />
+  <title>Scan3D v2 — AI 3D &amp; COLMAP+OpenMVS Tarayıcı</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="stylesheet" href="./styles.css" />
@@ -17,8 +17,8 @@
     <div class="brand">
       <img src="./icons/icon.svg" alt="" width="30" height="30" class="brand-icon" />
       <div class="brand-text">
-        <h1 class="brand-title" data-i18n="appTitle">Scan3D</h1>
-        <span class="brand-sub" data-i18n="appSub">Metrik 3D Tarayıcı Stüdyosu</span>
+        <h1 class="brand-title"><span data-i18n="appTitle">Scan3D</span> <span class="ver-tag">v2</span></h1>
+        <span class="brand-sub" data-i18n="appSub">AI 3D &amp; COLMAP+OpenMVS Tarayıcı</span>
       </div>
     </div>
 
@@ -38,17 +38,17 @@
     <div class="topbar-actions">
       <span id="backend-pill" class="status-pill" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
-        <span id="backend-pill-text" data-i18n="backendOffline">Çevrimdışı Tarayıcı Motoru</span>
+        <span id="backend-pill-text" data-i18n="backendOffline">Kasa Bağlı Değil</span>
       </span>
-      <button type="button" id="btn-pair-phone" class="icon-pill-btn" aria-label="Telefonu Bağla">
+      <button type="button" id="btn-pair-phone" class="icon-pill-btn" aria-label="Telefon ve Ayarlar">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
           <rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v7h-6"/>
         </svg>
-        <span class="hide-sm" data-i18n="phonePair">Telefonu Bağla</span>
+        <span class="hide-sm" data-i18n="phonePair">Telefon / Ayarlar</span>
       </button>
       <button type="button" id="btn-theme" class="icon-btn" aria-label="Tema değiştir" title="Tema değiştir">
-        <svg id="theme-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
         </svg>
       </button>
@@ -62,34 +62,36 @@
       <h2 id="scan-heading" class="sr-only">3D Tarama Yakalama Alanı</h2>
 
       <div class="scan-stage">
-        <!-- Mode selector pills -->
-        <div class="mode-strip" role="radiogroup" aria-label="Tarama modu">
-          <button type="button" class="mode-card active" data-mode="instant" role="radio" aria-checked="true">
-            <strong data-i18n="modeInstant">Anlık 3D</strong>
-            <small>AI Derinlik • 1 kare</small>
+        <!-- 4 Real Engine Mode Cards -->
+        <div class="mode-strip mode-strip-4" role="radiogroup" aria-label="Tarama motoru">
+          <button type="button" class="mode-card active" data-mode="ai3d" role="radio" aria-checked="true">
+            <strong data-i18n="modeAi3d">AI 3D (Tam 360°)</strong>
+            <small>TripoSR + Hunyuan3D / Hi3DGen</small>
           </button>
-          <button type="button" class="mode-card" data-mode="orbit" role="radio" aria-checked="false">
-            <strong data-i18n="modeOrbit">360° Tur</strong>
-            <small>SIFT + TSDF • 8–24 kare</small>
+          <button type="button" class="mode-card" data-mode="photogrammetry" role="radio" aria-checked="false">
+            <strong data-i18n="modePhotogrammetry">COLMAP + OpenMVS</strong>
+            <small>C++ Yoğun MVS • Video / Foto</small>
           </button>
           <button type="button" class="mode-card" data-mode="turntable" role="radio" aria-checked="false">
             <strong data-i18n="modeTurntable">Metrik Mat</strong>
-            <small>ArUco ±1 mm • 8–24 kare</small>
+            <small>ArUco ±1 mm • AI Siluet</small>
+          </button>
+          <button type="button" class="mode-card" data-mode="relief" role="radio" aria-checked="false">
+            <strong data-i18n="modeRelief">Rölyef / Litofan</strong>
+            <small>2.5D Kabartma • Depth V2</small>
           </button>
         </div>
-        <p id="mode-hint" class="mode-hint" data-i18n="modeInstantHint">Tek fotoğrafla yapay zeka derinlik taraması (2 sn • mat gerekmez)</p>
+        <p id="mode-hint" class="mode-hint" data-i18n="modeAi3dHint">1–4 telefon fotoğrafından (Ön/Arka/Sol/Sağ) gerçek tam 360° 3D model.</p>
 
         <!-- Camera Viewfinder -->
         <div class="viewfinder-wrap" id="viewfinder-wrap">
           <video id="camera-video" autoplay playsinline muted aria-label="Canlı kamera önizlemesi"></video>
 
-          <!-- Reticle & 360° Coverage Ring Overlay -->
           <div class="vf-overlay" aria-hidden="true">
             <svg id="coverage-ring" class="coverage-ring" viewBox="0 0 220 220"></svg>
             <div class="vf-crosshair"></div>
           </div>
 
-          <!-- Top Viewfinder HUD -->
           <div class="vf-hud-top">
             <span class="hud-chip" id="hud-sharpness">
               <span data-i18n="sharpness">Netlik</span>: <strong id="val-sharpness">--</strong>
@@ -102,14 +104,13 @@
             </span>
           </div>
 
-          <!-- Idle / Start Camera prompt -->
           <div id="vf-idle" class="vf-idle">
             <div class="vf-idle-card">
               <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                 <circle cx="12" cy="13" r="4"/>
               </svg>
-              <p id="vf-idle-msg">Canlı telefon kamerasını açın veya galeriden fotoğraf seçin.</p>
+              <p id="vf-idle-msg">Nesneyi net ve tek başına kadraja alın. Canlı kamera, telefon kamerası veya 360° video kullanabilirsiniz.</p>
               <div class="vf-idle-btns">
                 <button type="button" id="btn-start-cam" class="btn primary">
                   <span data-i18n="startCamera">Kamerayı Aç</span>
@@ -120,11 +121,13 @@
                 <label class="btn ghost" for="input-gallery">
                   <span data-i18n="importPhotos">Fotoğraf Seç</span>
                 </label>
+                <label class="btn ghost" for="input-video" id="btn-video-pick" hidden>
+                  <span data-i18n="importVideo">360° Video Seç / Çek</span>
+                </label>
               </div>
             </div>
           </div>
 
-          <!-- Active Camera Controls Bar -->
           <div id="vf-controls" class="vf-controls" hidden>
             <div class="vf-aux-left">
               <button type="button" id="btn-torch" class="vf-tool-btn" aria-label="Flaş" title="Flaş" hidden>
@@ -155,36 +158,75 @@
         <!-- Hidden file inputs -->
         <input id="input-gallery" type="file" accept="image/*" multiple hidden />
         <input id="input-native-cam" type="file" accept="image/*" capture="environment" hidden />
+        <input id="input-video" type="file" accept="video/*" hidden />
         <input id="input-bg-mat" type="file" accept="image/*" hidden />
         <input id="input-mesh-file" type="file" accept=".stl,.obj" hidden />
 
-        <!-- Captured Frames Filmstrip -->
+        <!-- Captured Frames / Video Strip -->
         <div class="filmstrip-bar">
           <div class="filmstrip-head">
-            <span class="filmstrip-title">Yakalanan Kareler (<span id="strip-count">0</span>)</span>
+            <span class="filmstrip-title">Yakalanan Girdi (<span id="strip-count">0</span>)</span>
             <div class="filmstrip-actions">
               <label class="text-btn" for="input-gallery">+ <span data-i18n="importPhotos">Fotoğraf Seç</span></label>
+              <label class="text-btn" for="input-video" id="strip-video-btn" hidden>+ Video</label>
               <button type="button" id="btn-clear-frames" class="text-btn danger" disabled data-i18n="clearFrames">Temizle</button>
             </div>
           </div>
+          <div id="video-badge" class="video-chip" hidden></div>
           <div id="filmstrip-list" class="filmstrip-list" role="list" aria-label="Yakalanan fotoğraf kareleri"></div>
         </div>
       </div>
 
-      <!-- Right Inspector: Scan Parameters & Trigger -->
+      <!-- Right Inspector: Engine Controls -->
       <aside class="inspector" aria-label="Tarama ayarları">
         <div class="panel-group">
-          <h3 class="panel-title">Tarama Ayarları</h3>
+          <h3 class="panel-title">Motor &amp; Tarama Ayarları</h3>
 
           <div class="field">
             <label for="scan-name">Tarama Adı</label>
             <input id="scan-name" type="text" maxlength="60" placeholder="Tarama adı (opsiyonel)" />
           </div>
 
+          <!-- AI 3D Engine Picker -->
+          <div id="ai3d-only-fields" class="panel-group">
+            <div class="field">
+              <label for="opt-ai-provider" data-i18n="aiEngine">3D AI Motoru</label>
+              <select id="opt-ai-provider">
+                <option value="auto" selected>Otomatik En İyi (GPU SOTA → Yerel TripoSR)</option>
+                <option value="local_triposr">Yerel TripoSR (100% Kasa CPU • Sınırsız)</option>
+                <option value="hi3dgen">Stable-X Hi3DGen (Ultra Keskin Geometri)</option>
+                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360°)</option>
+                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (PBR Doku + 3D)</option>
+                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku)</option>
+                <option value="trellis">TRELLIS Çoklu Açı (PBR Doku)</option>
+                <option value="triposg">VAST-AI TripoSG (SDF Geometri)</option>
+              </select>
+            </div>
+            <div class="callout-card">
+              <strong>İpucu — En İyi 3D Sonuç İçin</strong>
+              <p>Tek fotoğraf atabilir veya <strong>Ön, Arka, Sol, Sağ</strong> 4 açı çekebilirsiniz. Bulut GPU kotası dolsa bile <strong>Yerel TripoSR</strong> sınırsız tam 360° üretir.</p>
+            </div>
+          </div>
+
+          <!-- COLMAP + OpenMVS Fields -->
+          <div id="mvs-only-fields" class="panel-group" hidden>
+            <div class="callout-card">
+              <strong>C++ COLMAP 4.3 + OpenMVS 2.4</strong>
+              <p>Nesnenin etrafında yavaşça 10–25 saniyelik <strong>360° video</strong> çekin veya %60+ örtüşen <strong>15–35 fotoğraf</strong> yükleyin. Gerçek yoğun nokta bulutu + fotometrik iyileştirme + UV doku üretir.</p>
+              <label class="btn secondary sm full-w" for="input-video">
+                <span data-i18n="importVideo">360° Video Seç / Çek</span>
+              </label>
+            </div>
+            <label class="check-row">
+              <input id="opt-mask-bg" type="checkbox" />
+              <span data-i18n="maskBgLabel">AI arka plan maskeleme (U2NetP)</span>
+            </label>
+          </div>
+
           <div class="field">
-            <label for="opt-quality" data-i18n="quality">Çözünürlük</label>
+            <label for="opt-quality" data-i18n="quality">Kalite</label>
             <select id="opt-quality">
-              <option value="fast">Hızlı (1–3 sn)</option>
+              <option value="fast">Hızlı</option>
               <option value="balanced" selected>Dengeli (Önerilen)</option>
               <option value="high">Yüksek Detay</option>
             </select>
@@ -198,13 +240,14 @@
             <input id="opt-size" type="range" min="25" max="280" step="5" value="100" />
           </div>
 
-          <div id="instant-only-fields">
+          <!-- Relief / Lithophane only fields -->
+          <div id="relief-only-fields" class="panel-group" hidden>
             <div class="field">
               <div class="field-row">
-                <label for="opt-depth" data-i18n="depthScale">Derinlik (mm)</label>
-                <output id="out-depth" for="opt-depth" class="mono">28 mm</output>
+                <label for="opt-depth" data-i18n="depthScale">Kabartma Derinliği (mm)</label>
+                <output id="out-depth" for="opt-depth" class="mono">24 mm</output>
               </div>
-              <input id="opt-depth" type="range" min="4" max="80" step="2" value="28" />
+              <input id="opt-depth" type="range" min="4" max="80" step="2" value="24" />
             </div>
 
             <div class="field">
@@ -218,8 +261,8 @@
             <div class="field">
               <label for="opt-solid" data-i18n="solidMode">Kapatma Modu</label>
               <select id="opt-solid">
-                <option value="flat_back">Düz Taban (Baskıya Hazır)</option>
-                <option value="symmetric_3d">Simetrik Çift Yüz 3D</option>
+                <option value="flat_back">Düz Taban (Rölyef / Baskı)</option>
+                <option value="symmetric_3d">Simetrik Çift Yüz</option>
               </select>
             </div>
 
@@ -232,10 +275,11 @@
             </div>
           </div>
 
-          <div id="turntable-only-fields" hidden>
+          <!-- Turntable Mat Fields -->
+          <div id="turntable-only-fields" class="panel-group" hidden>
             <div class="callout-card">
               <strong>A4 ArUco Kalibrasyon Matı (1:1)</strong>
-              <p>Matı %100 ölçekte yazdırın veya bir tablet ekranında açıp nesneyi merkez daireye koyun.</p>
+              <p>Matı %100 ölçekte yazdırıp nesneyi merkeze koyun. U2NetP AI siluet + 12× ArUco ile gerçek mm ölçüler çıkarır.</p>
               <div class="btn-row">
                 <a id="btn-download-mat" class="btn secondary sm" href="./Scan3D_Metrik_Mat_A4_1to1.svg" download="Scan3D_Metrik_Mat_A4_1to1.svg" data-i18n="downloadMat">Matı İndir (SVG)</a>
                 <button type="button" id="btn-preview-mat" class="btn ghost sm" data-i18n="printMat">Önizle / Yazdır</button>
@@ -249,15 +293,15 @@
           <div class="field">
             <div class="field-row">
               <label for="opt-smooth" data-i18n="smoothIters">Yumuşatma</label>
-              <output id="out-smooth" for="opt-smooth" class="mono">5</output>
+              <output id="out-smooth" for="opt-smooth" class="mono">3</output>
             </div>
-            <input id="opt-smooth" type="range" min="0" max="12" step="1" value="5" />
+            <input id="opt-smooth" type="range" min="0" max="10" step="1" value="3" />
           </div>
         </div>
 
         <div class="panel-group sticky-cta">
           <button type="button" id="btn-build-3d" class="btn primary lg full-w" disabled>
-            <span data-i18n="build3d">3D Model Oluştur</span>
+            <span data-i18n="build3d">Gerçek 3D Oluştur</span>
           </button>
           <div class="quick-links">
             <button type="button" id="btn-load-demo" class="text-btn" data-i18n="demoScan">Örnek 3D Model</button>
@@ -276,9 +320,9 @@
           <canvas id="gl-canvas" aria-label="Etkileşimli 3D tarama görünümü"></canvas>
           <canvas id="overlay-canvas" aria-hidden="true"></canvas>
 
-          <!-- Floating Viewport Toolbar -->
           <div class="vp-top-hud">
             <span id="vp-model-name" class="hud-chip strong">Scan3D</span>
+            <span id="vp-engine-tag" class="hud-chip mono" hidden>TripoSR</span>
             <span id="vp-watertight" class="badge ok" hidden>Su Geçirmez</span>
             <span id="vp-renderer-tag" class="hud-chip mono">WebGL2</span>
           </div>
@@ -297,7 +341,6 @@
       </div>
 
       <aside class="inspector" aria-label="Model metroloji ve dışa aktarma">
-        <!-- Export Panel FIRST — highest priority action for user! -->
         <div class="panel-group">
           <h3 class="panel-title" data-i18n="exportTitle">3D Dosya Çıktısı</h3>
           <div class="export-grid">
@@ -313,20 +356,19 @@
               <strong>.OBJ</strong>
               <span>Blender / CAD</span>
             </button>
+            <button type="button" class="export-btn" data-export="glb">
+              <strong>.GLB</strong>
+              <span>PBR Dokulu 3D</span>
+            </button>
             <button type="button" class="export-btn" data-export="ply">
               <strong>.PLY</strong>
               <span>MeshLab</span>
             </button>
-            <button type="button" class="export-btn" data-export="glb">
-              <strong>.GLB</strong>
-              <span>Web / AR</span>
-            </button>
           </div>
         </div>
 
-        <!-- Metrology Telemetry -->
         <div class="panel-group">
-          <h3 class="panel-title">Metroloji & Baskı Sağlığı</h3>
+          <h3 class="panel-title">Metroloji &amp; Baskı Sağlığı</h3>
           <dl class="metrics-grid">
             <div class="metric-box">
               <dt data-i18n="dimsLabel">Boyutlar (G×D×Y)</dt>
@@ -347,9 +389,8 @@
           </dl>
         </div>
 
-        <!-- Precision Editing Tools -->
         <div class="panel-group">
-          <h3 class="panel-title">Hassas Kalibrasyon & Kesit</h3>
+          <h3 class="panel-title">Hassas Kalibrasyon &amp; Optimizasyon</h3>
 
           <div class="field">
             <div class="field-row">
@@ -376,7 +417,10 @@
             <div class="inline-form">
               <input id="input-trim-mm" type="number" min="0.5" max="80" step="0.5" value="2.0" />
               <button type="button" id="btn-trim-base" class="btn secondary sm" data-i18n="applyTrim">Tabanı Kes</button>
+            </div>
+            <div class="btn-row">
               <button type="button" id="btn-smooth-mesh" class="btn ghost sm" data-i18n="applySmooth">Yumuşat</button>
+              <button type="button" id="btn-decimate-mesh" class="btn ghost sm" data-i18n="applyDecimate">QEM Sadeleştir (40K)</button>
             </div>
           </div>
         </div>
@@ -416,14 +460,14 @@
     </button>
   </nav>
 
-  <!-- Phone Pairing QR Modal -->
+  <!-- Phone Pairing & Settings Modal -->
   <div id="modal-pair" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pair-title" hidden>
     <div class="modal-card">
       <div class="modal-head">
-        <h2 id="pair-title" data-i18n="phonePairTitle">Telefon Kamerasıyla Bağlan (HTTPS)</h2>
+        <h2 id="pair-title" data-i18n="phonePairTitle">Telefon Bağlantısı (HTTPS) &amp; GPU Ayarları</h2>
         <button type="button" class="icon-btn modal-close" data-close="modal-pair" aria-label="Kapat">✕</button>
       </div>
-      <p class="modal-desc" data-i18n="phonePairDesc">Telefon kameranızı QR koda tutun. Kamera erişimi için güvenli HTTPS tünel adresi otomatik seçilir.</p>
+      <p class="modal-desc" data-i18n="phonePairDesc">Telefon kameranızla QR kodu okutun. İsterseniz ücretsiz HuggingFace token girerek TRELLIS.2 &amp; Hunyuan3D-2.1 GPU kotasını 10× artırabilirsiniz.</p>
       <div id="qr-container" class="qr-box"></div>
       <div class="pair-url-row">
         <label for="pair-url-input" class="sr-only">Bağlantı adresi</label>
@@ -431,13 +475,31 @@
         <button type="button" id="btn-copy-url" class="btn primary sm" data-i18n="copyLink">Kopyala</button>
       </div>
       <div id="pair-alt-links" class="pair-alts"></div>
+
+      <hr class="modal-sep" />
+      <div class="field">
+        <label for="input-api-base">Kasa Sunucu Adresi (GitHub Pages'ten bağlanmak için)</label>
+        <div class="inline-form">
+          <input id="input-api-base" type="text" class="mono" placeholder="https://....trycloudflare.com" />
+          <button type="button" id="btn-save-server" class="btn secondary sm">Bağlan</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="input-hf-token">HuggingFace Token (Opsiyonel — Ücretsiz TRELLIS.2 / Hunyuan3D GPU Kotası)</label>
+        <div class="inline-form">
+          <input id="input-hf-token" type="password" class="mono" placeholder="hf_..." autocomplete="off" />
+          <button type="button" id="btn-save-token" class="btn primary sm" data-i18n="saveSettings">Kaydet</button>
+        </div>
+        <small id="hf-token-status" class="mono muted-txt"></small>
+      </div>
     </div>
   </div>
 
   <!-- Processing Progress Overlay -->
   <div id="modal-progress" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="prog-title" hidden>
     <div class="modal-card compact">
-      <h2 id="prog-title" data-i18n="processingTitle">3D Rekonstrüksiyon İşleniyor</h2>
+      <h2 id="prog-title" data-i18n="processingTitle">Gerçek 3D Rekonstrüksiyon Çalışıyor</h2>
       <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="prog-bar-wrap">
         <div id="prog-bar" class="progress-fill" style="width: 4%"></div>
       </div>
@@ -445,7 +507,6 @@
     </div>
   </div>
 
-  <!-- Toast notifications -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="./js/app.js"></script>

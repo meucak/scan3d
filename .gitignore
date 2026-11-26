@@ -5,6 +5,7 @@ __pycache__/
 venv/
 data/
 models/*.onnx
+models/triposr/*.ckpt
 *.log
 .DS_Store
 Thumbs.db

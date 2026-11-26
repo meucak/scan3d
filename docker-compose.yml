@@ -1,5 +1,6 @@
 services:
   scan3d:
+    image: scan3d-v2:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -7,8 +8,9 @@ services:
     restart: unless-stopped
     ports:
       - "8100:8100"
-    mem_limit: 2560m
-    cpus: 3.0
+    mem_limit: 4200m
+    memswap_limit: 6144m
+    cpus: 3.5
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -22,6 +24,10 @@ services:
       - TAILSCALE_IP=100.69.155.110
       - GITHUB_PAGES_URL=https://meucak.github.io/scan3d/
       - ORT_THREADS=3
+      - TORCH_THREADS=4
+      - ATEN_CPU_CAPABILITY=default
+      - DNNL_MAX_CPU_ISA=AVX
+      - MKL_ENABLE_INSTRUCTIONS=SSE4_2
     volumes:
       - ./backend:/app/backend:ro
       - ./docs:/app/docs:ro
@@ -32,7 +38,7 @@ services:
       interval: 20s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 20s
 
   scan3d-tunnel:
     image: cloudflare/cloudflared:latest

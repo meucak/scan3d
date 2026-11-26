@@ -318,8 +318,24 @@ def _extract_object_silhouette(view: CalibratedView, bg_view: Optional[Calibrate
                    (luma_drop / max(float(mat_std[0]) * 2.8, 28.0)) + \
                    (luma_rise / max(float(mat_std[0]) * 2.2, 18.0))
 
-        # Outside the paper mat (above horizon/background), include gradient/chroma if still inside cylinder ROI
-        fg = (fg_score > 1.35) & (roi_mask > 0)
+        # Fuse with local AI foreground matting (U2NetP) when available to reject shadows & glare on real desks!
+        fg_color = (fg_score > 1.35) & (roi_mask > 0)
+        try:
+            from .rembg_engine import segment_foreground_mask
+            ai_mask, ai_alpha = segment_foreground_mask(view.frame.rgb, quality="fast", threshold=0.35)
+            ai_in_roi = ai_mask & (roi_mask > 0)
+            # Combine AI silhouette with high-confidence color silhouette inside scan zone
+            if np.sum(ai_in_roi) > 80 and np.sum(fg_color) > 80:
+                overlap = float(np.sum(ai_in_roi & fg_color)) / float(max(np.sum(fg_color), 1))
+                # Use AI matte strictly to prune background clutter/shadows without bleeding onto white mat paper
+                if overlap > 0.35:
+                    fg = fg_color & (ai_alpha > 0.12)
+                else:
+                    fg = fg_color
+            else:
+                fg = fg_color
+        except Exception:
+            fg = fg_color
 
     # Morphological cleanup + fill interior holes + keep significant components
     m_u8 = fg.astype(np.uint8) * 255

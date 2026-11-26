@@ -117,16 +117,17 @@ async function main() {
     await page.keyboard.press("Escape");
     await page.waitForSelector("#modal-pair", { state: "hidden" });
 
-    // Upload real synthetic sample photo -> Full Server Depth Anything V2 Reconstruction!
+    // Upload real synthetic sample photo -> Full Server Reconstruction (Local TripoSR CPU or Relief fast E2E check!)
     const photoPath = await createSamplePhoto(page);
     await page.fill("#scan-name", "E2E_Test_Object");
+    await page.selectOption("#opt-ai-provider", "local_triposr");
     await page.selectOption("#opt-quality", "fast");
     await page.setInputFiles("#input-gallery", photoPath);
     await page.waitForFunction(() => document.getElementById("strip-count").textContent === "1");
 
     await page.click("#btn-build-3d");
-    // Wait until Studio view activates after server reconstruction completes
-    await page.waitForSelector("#view-studio.active", { timeout: 45000 });
+    // Wait until Studio view activates after real local TripoSR 360° reconstruction completes
+    await page.waitForSelector("#view-studio.active", { timeout: 180000 });
     await page.waitForSelector("#vp-watertight.ok", { timeout: 10000 });
 
     const dimsText = await page.textContent("#m-dims");
@@ -152,8 +153,10 @@ async function main() {
     await runAxe(page, "Desktop 3D Studio (Light)");
     await page.click("#btn-theme");
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
+    await page.waitForTimeout(260); // Wait for 140ms theme CSS transitions to settle
     await runAxe(page, "Desktop 3D Studio (Dark)");
     await page.click("#btn-theme");
+    await page.waitForTimeout(260);
 
     // Test server-side Vault & ALL 5 Export formats via API on the newly created scan!
     const scansResp = await (await fetch(`${BASE_URL}/api/scans`)).json();

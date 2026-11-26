@@ -1,10 +1,11 @@
-"""Scan3D FastAPI backend server: reconstruction job runner, vault, exporters, and static PWA host."""
+"""Scan3D v2.0 FastAPI backend: SOTA AI 3D (Cloud GPU + Local TripoSR), COLMAP+OpenMVS, Metric ArUco & Relief."""
 from __future__ import annotations
 
 import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -20,6 +21,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .engines.cloud_ai_engine import run_cloud_ai_3d
+from .engines.colmap_openmvs_engine import (
+    colmap_openmvs_available,
+    extract_keyframes_from_video,
+    reconstruct_colmap_openmvs,
+)
 from .engines.depth_engine import DepthEstimator, reconstruct_instant_depth
 from .engines.exporters import (
     export_3mf,
@@ -34,21 +41,25 @@ from .engines.mesh_ops import (
     MeshData,
     analyze_mesh,
     decimate_vertex_clustering,
+    load_external_mesh,
+    qem_simplify_mesh,
     rescale_mesh,
     taubin_smooth,
     trim_base_plane,
 )
-from .engines.photogrammetry_engine import reconstruct_freehand_orbit
+from .engines.rembg_engine import RembgSegmenter
+from .engines.triposr_engine import LocalTripoSREngine
 from .engines.turntable_engine import (
     detect_mat_pose,
     generate_calibration_mat_svg,
     reconstruct_turntable,
 )
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
+CONFIG_PATH = DATA_DIR / "config.json"
 TUNNEL_LOG_PATH = Path(os.environ.get("TUNNEL_LOG_PATH", "/app/data/logs/cloudflared.log"))
 LAN_IP = os.environ.get("LAN_IP", "192.168.1.100")
 TAILSCALE_IP = os.environ.get("TAILSCALE_IP", "100.69.155.110")
@@ -60,9 +71,10 @@ SCANS_DIR.mkdir(parents=True, exist_ok=True)
 SCAN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 MAX_FRAMES = 48
-MAX_FILE_BYTES = 12 * 1024 * 1024  # 12 MB per uploaded frame
+MAX_FILE_BYTES = 14 * 1024 * 1024      # 14 MB per photo
+MAX_VIDEO_BYTES = 120 * 1024 * 1024    # 120 MB for 360° phone walkaround video
 
-app = FastAPI(title="Scan3D Studio API", version=APP_VERSION)
+app = FastAPI(title="Scan3D Studio v2 API", version=APP_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -82,10 +94,40 @@ async def security_headers_middleware(request: Request, call_next):
     return resp
 
 
-# Bounded single-worker queue keeps 4-core Kasa responsive & prevents OOM on concurrent scans
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan3d-worker")
 _jobs_lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
+_cfg_lock = threading.Lock()
+
+
+def _load_config() -> Dict[str, Any]:
+    with _cfg_lock:
+        if CONFIG_PATH.exists():
+            try:
+                return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+
+def _save_config(cfg: Dict[str, Any]) -> None:
+    with _cfg_lock:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except Exception:
+            pass
+
+
+def _get_hf_token(override: Optional[str] = None) -> Optional[str]:
+    if override and override.strip():
+        return override.strip()
+    cfg_tok = str(_load_config().get("hf_token") or "").strip()
+    if cfg_tok:
+        return cfg_tok
+    env_tok = os.environ.get("HF_TOKEN", "").strip()
+    return env_tok or None
 
 
 def _read_tunnel_url() -> Optional[str]:
@@ -119,6 +161,7 @@ def _save_scan(
     mode: str,
     mesh: MeshData,
     thumb_bgr: Optional[np.ndarray] = None,
+    orig_glb_bytes: Optional[bytes] = None,
     elapsed_sec: float = 0.0,
 ) -> Dict[str, Any]:
     scan_dir = SCANS_DIR / scan_id
@@ -132,11 +175,14 @@ def _save_scan(
     )
     (scan_dir / "preview.sc3d").write_bytes(export_preview_bin(mesh))
 
+    if orig_glb_bytes and len(orig_glb_bytes) > 64:
+        (scan_dir / "original.glb").write_bytes(orig_glb_bytes)
+
     if thumb_bgr is not None:
         h, w = thumb_bgr.shape[:2]
         scale = 320.0 / max(h, w, 1)
         th = cv2.resize(thumb_bgr, (max(32, int(w * scale)), max(32, int(h * scale))), interpolation=cv2.INTER_AREA)
-        ok, enc = cv2.imencode(".jpg", th, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+        ok, enc = cv2.imencode(".jpg", th, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if ok:
             (scan_dir / "thumb.jpg").write_bytes(enc.tobytes())
 
@@ -152,6 +198,7 @@ def _save_scan(
         "camera_poses": mesh.camera_poses,
         "engine_meta": mesh.metadata,
         "has_thumb": (scan_dir / "thumb.jpg").exists(),
+        "has_original_glb": (scan_dir / "original.glb").exists(),
     }
     (scan_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
@@ -195,15 +242,24 @@ def _list_scans() -> List[Dict[str, Any]]:
 
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
-    est = DepthEstimator.get_instance()
+    depth_ok = DepthEstimator.get_instance().available
+    tripo_ok = LocalTripoSREngine.get_instance().available
+    mvs_ok = colmap_openmvs_available()
+    rembg_ok = RembgSegmenter.get_instance("fast").available
+    tok = _get_hf_token()
     with _jobs_lock:
         active = sum(1 for j in _jobs.values() if j["status"] in ("queued", "processing"))
     return {
         "ok": True,
         "app": "scan3d",
         "version": APP_VERSION,
-        "model_ready": est.available,
-        "engines": ["instant", "orbit", "turntable"],
+        "model_ready": tripo_ok or depth_ok,
+        "triposr_ready": tripo_ok,
+        "colmap_openmvs_ready": mvs_ok,
+        "rembg_ready": rembg_ok,
+        "depth_ready": depth_ok,
+        "has_hf_token": bool(tok),
+        "engines": ["ai3d", "photogrammetry", "turntable", "relief"],
         "tunnel_url": _read_tunnel_url(),
         "lan_url": f"http://{LAN_IP}:{PORT}",
         "tailscale_url": f"http://{TAILSCALE_IP}:{PORT}",
@@ -216,6 +272,26 @@ def api_health() -> Dict[str, Any]:
 @app.get("/api/info")
 def api_info() -> Dict[str, Any]:
     return api_health()
+
+
+class SettingsUpdate(BaseModel):
+    hf_token: Optional[str] = None
+
+
+@app.get("/api/settings")
+def api_get_settings() -> Dict[str, Any]:
+    tok = _get_hf_token()
+    hint = f"{tok[:5]}...{tok[-4:]}" if tok and len(tok) > 10 else ("" if not tok else "***")
+    return {"has_hf_token": bool(tok), "hf_token_hint": hint}
+
+
+@app.post("/api/settings")
+def api_update_settings(body: SettingsUpdate) -> Dict[str, Any]:
+    cfg = _load_config()
+    if body.hf_token is not None:
+        cfg["hf_token"] = body.hf_token.strip()
+    _save_config(cfg)
+    return api_get_settings()
 
 
 @app.get("/api/mat/svg")
@@ -239,11 +315,7 @@ async def api_pose_check(file: UploadFile = File(...)) -> Dict[str, Any]:
 
     vw = detect_mat_pose(frame)
     if vw is None:
-        return {
-            "detected": False,
-            "markers": 0,
-            "sharpness": round(frame.sharpness, 1),
-        }
+        return {"detected": False, "markers": 0, "sharpness": round(frame.sharpness, 1)}
     return {
         "detected": True,
         "markers": vw.markers_found,
@@ -260,6 +332,7 @@ def _run_reconstruction_job(
     name: str,
     mode: str,
     raw_frames: List[bytes],
+    raw_video: Optional[bytes],
     raw_bg: Optional[bytes],
     angles: List[Optional[float]],
     params: Dict[str, Any],
@@ -275,16 +348,97 @@ def _run_reconstruction_job(
     try:
         with _jobs_lock:
             _jobs[job_id]["status"] = "processing"
-        update(5, f"{len(raw_frames)} fotoğraf çözülüyor...")
 
-        max_side = 1024 if mode != "instant" else 1152
         decoded: List[DecodedFrame] = []
-        for idx, rb in enumerate(raw_frames):
-            ang = angles[idx] if idx < len(angles) else None
-            decoded.append(decode_image_bytes(rb, max_side=max_side, angle_deg=ang))
-        bg_decoded = decode_image_bytes(raw_bg, max_side=max_side) if raw_bg else None
+        if raw_video:
+            update(5, "360° telefon videosundan en net anahtar kareler çıkarılıyor...")
+            target_kf = {"fast": 18, "balanced": 26, "high": 36}.get(params["quality"], 26)
+            decoded = extract_keyframes_from_video(raw_video, target_frames=target_kf, max_side=1280)
+        else:
+            update(5, f"{len(raw_frames)} fotoğraf çözülüyor...")
+            max_side = 1280 if mode == "photogrammetry" else 1024
+            for idx, rb in enumerate(raw_frames):
+                ang = angles[idx] if idx < len(angles) else None
+                decoded.append(decode_image_bytes(rb, max_side=max_side, angle_deg=ang))
 
-        if mode == "instant":
+        bg_decoded = decode_image_bytes(raw_bg, max_side=1024) if raw_bg else None
+        orig_glb_bytes: Optional[bytes] = None
+
+        if mode == "ai3d":
+            ai_provider = params.get("ai_provider", "auto")
+            hf_tok = _get_hf_token(params.get("hf_token"))
+
+            if ai_provider == "local_triposr":
+                mesh = LocalTripoSREngine.get_instance().reconstruct(
+                    decoded,
+                    quality=params["quality"],
+                    target_size_mm=params["target_size_mm"],
+                    smooth_iters=params["smooth_iters"],
+                    progress_cb=update,
+                )
+            else:
+                try:
+                    raw_mesh, ext, p_meta = run_cloud_ai_3d(
+                        decoded,
+                        provider=ai_provider,
+                        quality=params["quality"],
+                        hf_token=hf_tok,
+                        progress_cb=update,
+                    )
+                    update(84, f"{p_meta['provider']} 3D ağı işleniyor, doku ve su geçirmezlik onarılıyor...")
+                    tmp_f = Path(tempfile.mkdtemp(prefix="scan3d_imp_"))
+                    try:
+                        mpath = tmp_f / f"cloud_out{ext}"
+                        mpath.write_bytes(raw_mesh)
+                        max_f = {"fast": 65000, "balanced": 95000, "high": 140000}.get(params["quality"], 95000)
+                        mesh, orig_glb_bytes = load_external_mesh(
+                            str(mpath),
+                            target_max_mm=params["target_size_mm"],
+                            max_faces=max_f,
+                            y_up_to_z_up=True,
+                            keep_main_component=True,
+                            close_holes=True,
+                        )
+                        mesh.metadata = {"engine": "cloud_sota_ai3d", **p_meta}
+                    finally:
+                        shutil.rmtree(tmp_f, ignore_errors=True)
+                except Exception as cloud_err:
+                    # Seamless automatic fallback to 100% LOCAL TripoSR CPU — NEVER fails on ZeroGPU quota!
+                    if LocalTripoSREngine.get_instance().available:
+                        update(18, "Bulut GPU kotası dolu — Yerel Kasa TripoSR 360° AI motoruna geçiliyor...")
+                        mesh = LocalTripoSREngine.get_instance().reconstruct(
+                            decoded,
+                            quality=params["quality"],
+                            target_size_mm=params["target_size_mm"],
+                            smooth_iters=params["smooth_iters"],
+                            progress_cb=update,
+                        )
+                        mesh.metadata["cloud_fallback_reason"] = str(cloud_err)[:160]
+                    else:
+                        raise cloud_err
+
+        elif mode in ("photogrammetry", "orbit"):
+            if colmap_openmvs_available() and len(decoded) >= 5:
+                mesh, orig_glb_bytes = reconstruct_colmap_openmvs(
+                    decoded,
+                    quality=params["quality"],
+                    target_size_mm=params["target_size_mm"],
+                    mask_background=bool(params.get("mask_bg", False)),
+                    progress_cb=update,
+                )
+            else:
+                raise ValueError("COLMAP + OpenMVS fotogrametri için en az 5 fotoğraf veya 360° video gereklidir.")
+
+        elif mode == "turntable":
+            mesh = reconstruct_turntable(
+                decoded,
+                bg_frame=bg_decoded,
+                quality=params["quality"],
+                smooth_iters=params["smooth_iters"],
+                progress_cb=update,
+            )
+
+        elif mode in ("relief", "instant"):
             mesh = reconstruct_instant_depth(
                 decoded,
                 quality=params["quality"],
@@ -297,28 +451,11 @@ def _run_reconstruction_job(
                 smooth_iters=params["smooth_iters"],
                 progress_cb=update,
             )
-        elif mode == "turntable":
-            mesh = reconstruct_turntable(
-                decoded,
-                bg_frame=bg_decoded,
-                quality=params["quality"],
-                smooth_iters=params["smooth_iters"],
-                progress_cb=update,
-            )
-        elif mode == "orbit":
-            mesh = reconstruct_freehand_orbit(
-                decoded,
-                quality=params["quality"],
-                target_size_mm=params["target_size_mm"],
-                smooth_iters=params["smooth_iters"],
-                progress_cb=update,
-            )
         else:
             raise ValueError(f"Bilinmeyen tarama modu: {mode}")
 
-        # Cap extreme triangle counts for smooth mobile rendering
-        if len(mesh.faces) > 140000:
-            mesh = decimate_vertex_clustering(mesh, max_faces=120000)
+        if len(mesh.faces) > 150000:
+            mesh = qem_simplify_mesh(mesh, target_faces=120000)
 
         elapsed = time.perf_counter() - t0
         meta = _save_scan(
@@ -327,6 +464,7 @@ def _run_reconstruction_job(
             mode=mode,
             mesh=mesh,
             thumb_bgr=decoded[0].bgr if decoded else None,
+            orig_glb_bytes=orig_glb_bytes,
             elapsed_sec=elapsed,
         )
         with _jobs_lock:
@@ -348,38 +486,51 @@ def _run_reconstruction_job(
 
 @app.post("/api/scans")
 async def api_create_scan(
-    files: List[UploadFile] = File(...),
+    files: Optional[List[UploadFile]] = File(default=None),
+    video: Optional[UploadFile] = File(default=None),
     bg_file: Optional[UploadFile] = File(default=None),
-    mode: str = Form(default="instant"),
+    mode: str = Form(default="ai3d"),
+    ai_provider: str = Form(default="auto"),
+    hf_token: str = Form(default=""),
     name: str = Form(default=""),
     quality: str = Form(default="balanced"),
     target_size_mm: float = Form(default=100.0),
     depth_scale_mm: float = Form(default=28.0),
     base_thickness_mm: float = Form(default=4.0),
     mask_mode: str = Form(default="auto"),
+    mask_bg: int = Form(default=0),
     bg_cutoff: float = Form(default=0.25),
     solid_mode: str = Form(default="flat_back"),
-    smooth_iters: int = Form(default=5),
+    smooth_iters: int = Form(default=3),
     angles_json: str = Form(default="[]"),
 ) -> JSONResponse:
-    if mode not in ("instant", "orbit", "turntable"):
+    if mode not in ("ai3d", "photogrammetry", "orbit", "turntable", "relief", "instant"):
         raise HTTPException(status_code=400, detail="Geçersiz tarama modu.")
     if quality not in ("fast", "balanced", "high"):
         quality = "balanced"
-    if not files or len(files) > MAX_FRAMES:
-        raise HTTPException(status_code=400, detail=f"1 ile {MAX_FRAMES} arasında fotoğraf yüklenebilir.")
+
+    raw_video: Optional[bytes] = None
+    if video is not None:
+        vdata = await video.read()
+        if vdata:
+            if len(vdata) > MAX_VIDEO_BYTES:
+                raise HTTPException(status_code=413, detail="Video boyutu 120 MB sınırını aşıyor.")
+            raw_video = vdata
 
     raw_frames: List[bytes] = []
-    for f in files:
-        data = await f.read()
-        if not data:
-            continue
-        if len(data) > MAX_FILE_BYTES:
-            raise HTTPException(status_code=413, detail="Fotoğraf boyutu 12 MB sınırını aşıyor.")
-        raw_frames.append(data)
+    if files:
+        if len(files) > MAX_FRAMES:
+            raise HTTPException(status_code=400, detail=f"En fazla {MAX_FRAMES} fotoğraf yüklenebilir.")
+        for f in files:
+            data = await f.read()
+            if not data:
+                continue
+            if len(data) > MAX_FILE_BYTES:
+                raise HTTPException(status_code=413, detail="Fotoğraf boyutu 14 MB sınırını aşıyor.")
+            raw_frames.append(data)
 
-    if not raw_frames:
-        raise HTTPException(status_code=400, detail="Geçerli fotoğraf yüklenmedi.")
+    if not raw_frames and not raw_video:
+        raise HTTPException(status_code=400, detail="En az 1 fotoğraf veya 360° video yükleyin.")
 
     raw_bg = None
     if bg_file is not None:
@@ -400,11 +551,14 @@ async def api_create_scan(
     display_name = name.strip()[:60] if name.strip() else f"Tarama {datetime.now().strftime('%H:%M:%S')}"
 
     params = {
+        "ai_provider": ai_provider,
+        "hf_token": hf_token.strip() or None,
         "quality": quality,
         "target_size_mm": float(np.clip(target_size_mm, 15.0, 500.0)),
         "depth_scale_mm": float(np.clip(depth_scale_mm, 2.0, 180.0)),
         "base_thickness_mm": float(np.clip(base_thickness_mm, 1.0, 40.0)),
         "mask_mode": mask_mode if mask_mode in ("auto", "full", "threshold") else "auto",
+        "mask_bg": bool(mask_bg),
         "bg_cutoff": float(np.clip(bg_cutoff, 0.0, 0.92)),
         "solid_mode": solid_mode if solid_mode in ("flat_back", "symmetric_3d") else "flat_back",
         "smooth_iters": int(np.clip(smooth_iters, 0, 12)),
@@ -419,7 +573,6 @@ async def api_create_scan(
             "stage": "Sıraya alındı...",
             "created_at": time.time(),
         }
-        # Prune old completed job records (> 100)
         if len(_jobs) > 100:
             old_keys = sorted(_jobs.keys(), key=lambda k: _jobs[k]["created_at"])[: len(_jobs) - 80]
             for k in old_keys:
@@ -433,6 +586,7 @@ async def api_create_scan(
         display_name,
         mode,
         raw_frames,
+        raw_video,
         raw_bg,
         angles,
         params,
@@ -520,7 +674,13 @@ def api_edit_scan(scan_id: str, body: MeshEditRequest) -> Dict[str, Any]:
         mesh = taubin_smooth(mesh, iterations=iters, preserve_z_floor=True)
     elif body.action == "decimate":
         mf = int(np.clip(body.max_faces or 40000, 1000, 150000))
-        mesh = decimate_vertex_clustering(mesh, max_faces=mf)
+        mesh = qem_simplify_mesh(mesh, target_faces=mf)
+
+    # Invalidate original.glb if geometry changed so GLB export reflects edited geometry
+    orig_glb = scan_dir / "original.glb"
+    if orig_glb.exists():
+        orig_glb.unlink(missing_ok=True)
+        meta["has_original_glb"] = False
 
     np.savez_compressed(
         scan_dir / "mesh.npz",
@@ -546,11 +706,23 @@ def api_export_scan(scan_id: str, fmt: str) -> Response:
     if not mp.exists():
         raise HTTPException(status_code=404, detail="Tarama bulunamadı.")
     meta = json.loads(mp.read_text(encoding="utf-8"))
-    mesh = _load_mesh(scan_dir)
     base_name = _safe_filename(meta.get("name", scan_id))
 
+    # Preserve lossless original PBR-textured GLB if geometry wasn't altered!
+    if fmt == "glb" and (scan_dir / "original.glb").exists():
+        blob = (scan_dir / "original.glb").read_bytes()
+        return Response(
+            content=blob,
+            media_type="model/gltf-binary",
+            headers={
+                "Content-Disposition": f'attachment; filename="{base_name}.glb"',
+                "Content-Length": str(len(blob)),
+            },
+        )
+
+    mesh = _load_mesh(scan_dir)
     if fmt == "stl":
-        blob = export_stl_binary(mesh, header_text=f"Scan3D {base_name} (mm)")
+        blob = export_stl_binary(mesh, header_text=f"Scan3D v2 {base_name} (mm)")
         mime = "model/stl"
     elif fmt == "3mf":
         blob = export_3mf(mesh, title=meta.get("name", "Scan3D Model"))
@@ -584,7 +756,6 @@ def api_delete_scan(scan_id: str) -> Dict[str, Any]:
     return {"ok": True, "deleted": scan_id}
 
 
-# Static PWA file serving (with strict path containment)
 @app.get("/")
 def serve_index():
     idx = DOCS_DIR / "index.html"
