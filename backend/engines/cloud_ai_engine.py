@@ -1,6 +1,7 @@
-"""State-of-the-Art Cloud GPU 3D Model Pool (Hi3DGen, Hunyuan3D-2mv/2.1/2, TRELLIS.2/TRELLIS, TripoSG)."""
+"""State-of-the-Art Cloud GPU 3D Model Pool (Hunyuan3D-2mv/2.1/2, Hi3DGen, TRELLIS.2/TRELLIS)."""
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import tempfile
@@ -11,6 +12,32 @@ import cv2
 import numpy as np
 
 from .image_utils import DecodedFrame
+
+
+def _make_client(repo: str, hf_token: Optional[str], timeout: float = 90.0):
+    """Instantiate gradio_client.Client safely across gradio_client v1.x (hf_token) and v2.x (token)."""
+    from gradio_client import Client
+
+    params = inspect.signature(Client.__init__).parameters
+    kwargs: Dict = {"verbose": False}
+    if "httpx_kwargs" in params:
+        kwargs["httpx_kwargs"] = {"timeout": timeout}
+    tok = (hf_token or "").strip() or None
+    if "hf_token" in params:
+        kwargs["hf_token"] = tok
+    elif "token" in params:
+        kwargs["token"] = tok
+    return Client(repo, **kwargs)
+
+
+def _is_zerogpu_quota_error(msg: str) -> bool:
+    low = msg.lower()
+    return (
+        "zerogpu" in low
+        or "quota" in low
+        or "runs limit" in low
+        or "authenticate with a hugging face token" in low
+    )
 
 
 def _extract_filepath(item) -> Optional[str]:
@@ -37,10 +64,10 @@ def _extract_filepath(item) -> Optional[str]:
 
 
 def _run_hi3dgen(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
-    report(22, "Stable-X Hi3DGen GPU (A10G) bağlanıyor...")
-    client = Client("Stable-X/Hi3DGen", token=hf_token or None, verbose=False)
+    report(22, "Stable-X Hi3DGen GPU bağlanıyor...")
+    client = _make_client("Stable-X/Hi3DGen", hf_token)
     report(34, "Hi3DGen ön plan ayrıştırma ve normal köprüsü...")
     prep = client.predict(image=handle_file(img_paths[0]), api_name="/preprocess_image")
     prep_path = _extract_filepath(prep) or img_paths[0]
@@ -58,57 +85,28 @@ def _run_hi3dgen(img_paths: List[str], hf_token: Optional[str], quality: str, re
     mesh_path = _extract_filepath(res[3] if len(res) > 3 else None) or _extract_filepath(res[2] if len(res) > 2 else None) or _extract_filepath(res)
     if not mesh_path:
         raise RuntimeError("Hi3DGen mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "Stable-X/Hi3DGen", "multiview": False}
+    return mesh_path, {"provider": "Stable-X/Hi3DGen", "multiview": False, "views": 1}
 
 
 def _run_hunyuan_2mv(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
     report(22, "Tencent Hunyuan3D-2mv (Çoklu Açı GPU) bağlanıyor...")
-    client = Client("tencent/Hunyuan3D-2mv", token=hf_token or None, verbose=False)
+    client = _make_client("tencent/Hunyuan3D-2mv", hf_token)
     octree = 192 if quality == "fast" else (256 if quality == "balanced" else 320)
+    steps = 5 if quality == "fast" else (8 if quality == "balanced" else 15)
     f0 = handle_file(img_paths[0])
     f1 = handle_file(img_paths[1]) if len(img_paths) >= 2 else None
     f2 = handle_file(img_paths[2]) if len(img_paths) >= 3 else None
     f3 = handle_file(img_paths[3]) if len(img_paths) >= 4 else None
 
-    report(48, f"Hunyuan3D-2mv 360° 3D geometri üretiliyor ({min(len(img_paths), 4)} açı)...")
-    res = client.predict(
-        caption=None,
-        image=None,
-        mv_image_front=f0,
-        mv_image_back=f1,
-        mv_image_left=f2,
-        mv_image_right=f3,
-        steps=5,
-        guidance_scale=5.0,
-        seed=1234,
-        octree_resolution=octree,
-        check_box_rembg=True,
-        num_chunks=8000,
-        randomize_seed=False,
-        api_name="/shape_generation",
-    )
-    mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
-    if not mesh_path:
-        raise RuntimeError("Hunyuan3D-2mv mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "tencent/Hunyuan3D-2mv", "multiview": len(img_paths) > 1, "views": min(len(img_paths), 4)}
-
-
-def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
-
-    report(22, "Tencent Hunyuan3D-2.1 (PBR Doku + 3D) bağlanıyor...")
-    client = Client("tencent/Hunyuan3D-2.1", token=hf_token or None, verbose=False)
-    steps = 15 if quality == "fast" else (25 if quality == "balanced" else 35)
-    octree = 192 if quality == "fast" else (256 if quality == "balanced" else 320)
-
     kwargs = {
-        "image": handle_file(img_paths[0]) if len(img_paths) == 1 else None,
-        "mv_image_front": handle_file(img_paths[0]) if len(img_paths) > 1 else None,
-        "mv_image_back": handle_file(img_paths[1]) if len(img_paths) > 1 else None,
-        "mv_image_left": handle_file(img_paths[2]) if len(img_paths) > 2 else None,
-        "mv_image_right": handle_file(img_paths[3]) if len(img_paths) > 3 else None,
+        "caption": None,
+        "image": None,
+        "mv_image_front": f0,
+        "mv_image_back": f1,
+        "mv_image_left": f2,
+        "mv_image_right": f3,
         "steps": steps,
         "guidance_scale": 5.0,
         "seed": 1234,
@@ -117,23 +115,65 @@ def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str,
         "num_chunks": 8000,
         "randomize_seed": False,
     }
-    report(48, "Hunyuan3D-2.1 PBR dokulu 3D model sentezleniyor...")
+    n_views = min(len(img_paths), 4)
+    report(48, f"Hunyuan3D-2mv 360° PBR 3D üretiliyor ({n_views} açı)...")
+    try:
+        res = client.predict(**kwargs, api_name="/generation_all")
+        mesh_path = _extract_filepath(res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else None) or _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
+        textured = True
+    except Exception as exc:
+        if _is_zerogpu_quota_error(str(exc)):
+            raise
+        res = client.predict(**kwargs, api_name="/shape_generation")
+        mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
+        textured = False
+    if not mesh_path:
+        raise RuntimeError("Hunyuan3D-2mv mesh dosyası döndürmedi.")
+    return mesh_path, {"provider": "tencent/Hunyuan3D-2mv", "multiview": n_views > 1, "views": n_views, "textured": textured}
+
+
+def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
+    from gradio_client import handle_file
+
+    report(22, "Tencent Hunyuan3D-2.1 (PBR Doku + 3D) bağlanıyor...")
+    client = _make_client("tencent/Hunyuan3D-2.1", hf_token)
+    steps = 15 if quality == "fast" else (25 if quality == "balanced" else 35)
+    octree = 192 if quality == "fast" else (256 if quality == "balanced" else 320)
+
+    n_views = min(len(img_paths), 4)
+    kwargs = {
+        "image": handle_file(img_paths[0]) if n_views == 1 else None,
+        "mv_image_front": handle_file(img_paths[0]) if n_views > 1 else None,
+        "mv_image_back": handle_file(img_paths[1]) if n_views > 1 else None,
+        "mv_image_left": handle_file(img_paths[2]) if n_views > 2 else None,
+        "mv_image_right": handle_file(img_paths[3]) if n_views > 3 else None,
+        "steps": steps,
+        "guidance_scale": 5.0,
+        "seed": 1234,
+        "octree_resolution": octree,
+        "check_box_rembg": True,
+        "num_chunks": 8000,
+        "randomize_seed": False,
+    }
+    report(48, f"Hunyuan3D-2.1 PBR dokulu 3D model sentezleniyor ({n_views} açı)...")
     try:
         res = client.predict(**kwargs, api_name="/generation_all")
         mesh_path = _extract_filepath(res[1] if len(res) > 1 else None) or _extract_filepath(res[0])
-    except Exception:
+    except Exception as exc:
+        if _is_zerogpu_quota_error(str(exc)):
+            raise
         res = client.predict(**kwargs, api_name="/shape_generation")
         mesh_path = _extract_filepath(res[0])
     if not mesh_path:
         raise RuntimeError("Hunyuan3D-2.1 mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "tencent/Hunyuan3D-2.1", "multiview": len(img_paths) > 1}
+    return mesh_path, {"provider": "tencent/Hunyuan3D-2.1", "multiview": n_views > 1, "views": n_views}
 
 
 def _run_hunyuan_2(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
     report(22, "Tencent Hunyuan3D-2 bağlanıyor...")
-    client = Client("tencent/Hunyuan3D-2", token=hf_token or None, verbose=False)
+    client = _make_client("tencent/Hunyuan3D-2", hf_token)
     steps = 15 if quality == "fast" else 25
     report(48, "Hunyuan3D-2 3D şekil üretiliyor...")
     res = client.predict(
@@ -155,14 +195,14 @@ def _run_hunyuan_2(img_paths: List[str], hf_token: Optional[str], quality: str, 
     mesh_path = _extract_filepath(res[0])
     if not mesh_path:
         raise RuntimeError("Hunyuan3D-2 mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "tencent/Hunyuan3D-2", "multiview": False}
+    return mesh_path, {"provider": "tencent/Hunyuan3D-2", "multiview": False, "views": 1}
 
 
 def _run_trellis2(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
     report(20, "Microsoft TRELLIS.2 (PBR 3D) oturumu açılıyor...")
-    client = Client("microsoft/TRELLIS.2", token=hf_token or None, verbose=False)
+    client = _make_client("microsoft/TRELLIS.2", hf_token)
     client.predict(api_name="/start_session")
     prep = client.predict(input=handle_file(img_paths[0]), api_name="/preprocess_image")
     prep_path = _extract_filepath(prep) or img_paths[0]
@@ -174,21 +214,25 @@ def _run_trellis2(img_paths: List[str], hf_token: Optional[str], quality: str, r
     mesh_path = _extract_filepath(out[1] if len(out) > 1 else None) or _extract_filepath(out[0])
     if not mesh_path:
         raise RuntimeError("TRELLIS.2 GLB döndürmedi.")
-    return mesh_path, {"provider": "microsoft/TRELLIS.2", "multiview": False}
+    return mesh_path, {"provider": "microsoft/TRELLIS.2", "multiview": False, "views": 1}
 
 
 def _run_trellis_comm(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
     report(20, "TRELLIS (Tek/Çoklu Açı PBR) bağlanıyor...")
-    client = Client("trellis-community/TRELLIS", token=hf_token or None, verbose=False)
+    client = _make_client("trellis-community/TRELLIS", hf_token)
     client.predict(api_name="/start_session")
+    prep0 = client.predict(image=handle_file(img_paths[0]), api_name="/preprocess_image")
+    prep0_path = _extract_filepath(prep0) or img_paths[0]
+
     if len(img_paths) > 1:
         gallery = [{"image": handle_file(p)} for p in img_paths[:6]]
         prep_g = client.predict(images=gallery, api_name="/preprocess_images")
-        report(50, f"TRELLIS {min(len(img_paths), 6)} açıdan dokulu 3D ağ üretiyor...")
+        n_views = min(len(img_paths), 6)
+        report(50, f"TRELLIS {n_views} açıdan dokulu 3D ağ üretiyor...")
         out = client.predict(
-            image=None,
+            image=handle_file(prep0_path),
             multiimages=prep_g,
             seed=0,
             ss_guidance_strength=7.5,
@@ -201,11 +245,10 @@ def _run_trellis_comm(img_paths: List[str], hf_token: Optional[str], quality: st
             api_name="/generate_and_extract_glb",
         )
     else:
-        prep = client.predict(image=handle_file(img_paths[0]), api_name="/preprocess_image")
-        prep_path = _extract_filepath(prep) or img_paths[0]
+        n_views = 1
         report(50, "TRELLIS dokulu 3D model üretiyor...")
         out = client.predict(
-            image=handle_file(prep_path),
+            image=handle_file(prep0_path),
             multiimages=[],
             seed=0,
             ss_guidance_strength=7.5,
@@ -220,32 +263,7 @@ def _run_trellis_comm(img_paths: List[str], hf_token: Optional[str], quality: st
     mesh_path = _extract_filepath(out[2] if len(out) > 2 else None) or _extract_filepath(out[1] if len(out) > 1 else None)
     if not mesh_path:
         raise RuntimeError("TRELLIS GLB döndürmedi.")
-    return mesh_path, {"provider": "trellis-community/TRELLIS", "multiview": len(img_paths) > 1}
-
-
-def _run_triposg(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
-    from gradio_client import Client, handle_file
-
-    report(22, "VAST-AI TripoSG bağlanıyor...")
-    client = Client("VAST-AI/TripoSG", token=hf_token or None, verbose=False)
-    client.predict(api_name="/start_session")
-    seg = client.predict(image=handle_file(img_paths[0]), api_name="/run_segmentation")
-    seg_path = _extract_filepath(seg) or img_paths[0]
-    steps = 25 if quality == "fast" else 40
-    report(52, f"TripoSG yüksek çözünürlüklü SDF 3D üretiliyor ({steps} adım)...")
-    res = client.predict(
-        image=handle_file(seg_path),
-        seed=0,
-        num_inference_steps=steps,
-        guidance_scale=7.0,
-        simplify=True,
-        target_face_num=80000,
-        api_name="/image_to_3d",
-    )
-    mesh_path = _extract_filepath(res)
-    if not mesh_path:
-        raise RuntimeError("TripoSG GLB döndürmedi.")
-    return mesh_path, {"provider": "VAST-AI/TripoSG", "multiview": False}
+    return mesh_path, {"provider": "trellis-community/TRELLIS", "multiview": n_views > 1, "views": n_views}
 
 
 PROVIDERS = {
@@ -255,7 +273,6 @@ PROVIDERS = {
     "hunyuan2": _run_hunyuan_2,
     "trellis2": _run_trellis2,
     "trellis": _run_trellis_comm,
-    "triposg": _run_triposg,
 }
 
 
@@ -268,8 +285,7 @@ def run_cloud_ai_3d(
 ) -> Tuple[bytes, str, Dict]:
     """
     Run SOTA GPU Image-to-3D / Multi-View-to-3D with automatic multi-space failover.
-    Returns (raw_mesh_bytes, file_ext, engine_meta).
-    Raises RuntimeError with detailed failure summary if all cloud providers fail (caller falls back to local TripoSR!).
+    Short-circuits immediately when anonymous ZeroGPU quota is 0s to avoid wasting 30s probing identical Spaces.
     """
     def report(pct: int, msg: str) -> None:
         if progress_cb:
@@ -286,21 +302,15 @@ def run_cloud_ai_3d(
 
         if provider in PROVIDERS:
             order = [provider]
-            # Add smart backups in case selected Space hits quota
-            if len(frames) > 1:
-                for p_alt in ("hunyuan2mv", "hunyuan21", "trellis", "hi3dgen"):
-                    if p_alt not in order:
-                        order.append(p_alt)
-            else:
-                for p_alt in ("trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "hunyuan2", "triposg"):
-                    if p_alt not in order:
-                        order.append(p_alt)
+            backups = ("hunyuan2mv", "hunyuan21", "trellis", "hi3dgen") if len(frames) > 1 else ("trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "trellis")
+            for p_alt in backups:
+                if p_alt not in order:
+                    order.append(p_alt)
         else:
-            # Auto order: prefer multi-view models when >1 photos, best PBR/detail when 1 photo
             if len(frames) > 1:
-                order = ["hunyuan2mv", "hunyuan21", "trellis", "hi3dgen"] if not token else ["trellis", "hunyuan2mv", "hunyuan21", "hi3dgen"]
+                order = ["hunyuan2mv", "hunyuan21", "trellis", "hi3dgen"]
             else:
-                order = ["hi3dgen", "hunyuan2mv", "hunyuan21", "hunyuan2", "triposg"] if not token else ["trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "triposg"]
+                order = ["trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "trellis"] if token else ["hi3dgen", "hunyuan2mv", "hunyuan21", "trellis"]
 
         errors: List[str] = []
         for prov_key in order:
@@ -315,6 +325,15 @@ def run_cloud_ai_3d(
             except Exception as exc:
                 msg = str(exc).replace("\n", " ")[:180]
                 errors.append(f"{prov_key}: {msg}")
+                # All HF ZeroGPU Spaces share the same IP/account quota -> fast-fail cleanly without stalling!
+                if _is_zerogpu_quota_error(msg):
+                    if not token:
+                        raise RuntimeError(
+                            "HuggingFace ZeroGPU anonim kotası (0 sn) dolu — 4-açı bulut GPU (Hunyuan3D / TRELLIS.2) için Ayarlar'dan ücretsiz HF Token ekleyin."
+                        )
+                    raise RuntimeError(
+                        "HuggingFace ZeroGPU günlük kotanız doldu — Yerel TripoSR yedeği kullanılıyor."
+                    )
                 report(16, f"{prov_key} atlandı, sonraki GPU motora geçiliyor...")
 
         raise RuntimeError("Bulut GPU motorları yanıt vermedi: " + " | ".join(errors[:3]))

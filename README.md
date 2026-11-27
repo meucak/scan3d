@@ -1,10 +1,11 @@
-# Scan3D v2.1 — Real AI 3D & COLMAP+OpenMVS Phone Scanner Studio
+# Scan3D v2.2 — Real AI 3D & COLMAP+OpenMVS Phone Scanner Studio
 
 Telefon kameranızdan gerçek, **tam 360°**, **su geçirmez (watertight)** ve 3D baskıya hazır 3D taramalar üreten; **Binary STL**, renkli **ISO 3MF**, **OBJ**, **PLY** ve **PBR Dokulu GLB** çıktıları veren açık kaynak 3D tarayıcı stüdyosu.
 
-## Sıfır-Ayarlı Mobil Bağlantı (v2.1)
+## Sıfır-Ayarlı Mobil Bağlantı & Motor İyileştirmeleri (v2.2)
 - **Otomatik Canlı Keşif (Live Gist Beacon):** Telefonunuzdan `https://meucak.github.io/scan3d/` adresini açtığınızda uygulama, Kasa'nın güncel HTTPS tünel adresini otomatik bulur, eski/ölü önbellekli adresleri kendi kendine onarır ve anında bağlanır.
 - **Çift Sağlayıcılı Kendi Kendini Onaran HTTPS Tüneli:** Birincil Cloudflare HTTP/2 (`cloudflared`) + üstel geri çekilmeli otomatik `localhost.run` SSH yedeği ve ayrık Docker köprü ağı sayesinde Kasa servisi yeniden başlasa dahi mobil bağlantı kopmaz.
+- **Düzeltilmiş Bulut GPU + Post-SfM Masa Ayırmalı COLMAP/OpenMVS:** `gradio_client` `hf_token=` uyumu + `Hunyuan3D-2mv` PBR `/generation_all` + anonim ZeroGPU kotasında hızlı yedek geçiş; COLMAP'ta kamera pozunu tam sahneden kilitleyip ardından OpenMVS'de `U2NetP --mask-path` ile masayı otomatik temizleyen 2 aşamalı boru hattı ve şeffaf kalite/yedek bildirimleri.
 - **ISO/IEC 18004 Uyumlu QR Eşleştirme + Private Network Access CORS (`200 OK`)** ve PyTorch `mmap=True` sıfır-kopyalı düşük RAM TripoSR yüklemesi.
 
 ## 4 Gerçek Açık Kaynak 3D Motoru

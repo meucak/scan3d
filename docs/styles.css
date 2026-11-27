@@ -872,3 +872,27 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* Honest scan diagnostics & fallback banner (WCAG AAA contrast) */
+.diag-banner {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+.diag-banner.warn {
+  background: #FEF3C7;
+  color: #78350F;
+  border: 1px solid #D97706;
+}
+.diag-banner.info {
+  background: var(--surface-muted);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+}
+[data-theme="dark"] .diag-banner.warn {
+  background: #2D2212;
+  color: #FDE68A;
+  border-color: #B45309;
+}

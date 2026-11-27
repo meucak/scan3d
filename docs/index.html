@@ -194,12 +194,11 @@
               <select id="opt-ai-provider">
                 <option value="auto" selected>Otomatik En İyi (GPU SOTA → Yerel TripoSR)</option>
                 <option value="local_triposr">Yerel TripoSR (100% Kasa CPU • Sınırsız)</option>
-                <option value="hi3dgen">Stable-X Hi3DGen (Ultra Keskin Geometri)</option>
-                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360°)</option>
-                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (PBR Doku + 3D)</option>
-                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku)</option>
-                <option value="trellis">TRELLIS Çoklu Açı (PBR Doku)</option>
-                <option value="triposg">VAST-AI TripoSG (SDF Geometri)</option>
+                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360° • HF Token)</option>
+                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (PBR Doku + 3D • HF Token)</option>
+                <option value="hi3dgen">Stable-X Hi3DGen (Keskin Geometri • HF Token)</option>
+                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku • HF Token)</option>
+                <option value="trellis">TRELLIS Çoklu Açı (PBR Doku • HF Token)</option>
               </select>
             </div>
             <div class="callout-card">
@@ -218,8 +217,8 @@
               </label>
             </div>
             <label class="check-row">
-              <input id="opt-mask-bg" type="checkbox" />
-              <span data-i18n="maskBgLabel">AI arka plan maskeleme (U2NetP)</span>
+              <input id="opt-mask-bg" type="checkbox" checked />
+              <span data-i18n="maskBgLabel">Masa ve arka planı otomatik ayır (U2NetP — önerilen)</span>
             </label>
           </div>
 
@@ -369,6 +368,7 @@
 
         <div class="panel-group">
           <h3 class="panel-title">Metroloji &amp; Baskı Sağlığı</h3>
+          <div id="studio-diag-banner" class="diag-banner" role="status" hidden></div>
           <dl class="metrics-grid">
             <div class="metric-box">
               <dt data-i18n="dimsLabel">Boyutlar (G×D×Y)</dt>

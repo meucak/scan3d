@@ -58,7 +58,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -583,7 +583,8 @@ def _run_reconstruction_job(
                 except Exception as cloud_err:
                     # Seamless automatic fallback to 100% LOCAL TripoSR CPU — NEVER fails on ZeroGPU quota!
                     if LocalTripoSREngine.get_instance().available:
-                        update(18, "Bulut GPU kotası dolu — Yerel Kasa TripoSR 360° AI motoruna geçiliyor...")
+                        reason_short = str(cloud_err)[:220]
+                        update(18, "Bulut GPU kotası/erişimi yok — Yerel Kasa TripoSR 360° AI motoruna geçiliyor...")
                         mesh = LocalTripoSREngine.get_instance().reconstruct(
                             decoded,
                             quality=params["quality"],
@@ -591,7 +592,8 @@ def _run_reconstruction_job(
                             smooth_iters=params["smooth_iters"],
                             progress_cb=update,
                         )
-                        mesh.metadata["cloud_fallback_reason"] = str(cloud_err)[:160]
+                        mesh.metadata["frames_submitted"] = len(decoded)
+                        mesh.metadata["cloud_fallback_reason"] = reason_short
                     else:
                         raise cloud_err
 
@@ -676,7 +678,7 @@ async def api_create_scan(
     depth_scale_mm: float = Form(default=28.0),
     base_thickness_mm: float = Form(default=4.0),
     mask_mode: str = Form(default="auto"),
-    mask_bg: int = Form(default=0),
+    mask_bg: int = Form(default=1),
     bg_cutoff: float = Form(default=0.25),
     solid_mode: str = Form(default="flat_back"),
     smooth_iters: int = Form(default=3),

@@ -463,8 +463,17 @@ async function runServerReconstruction() {
         await loadServerScan(job.scan_id, job.meta);
         showProgress(false);
         switchView("studio");
-        const eng = job.meta?.engine_meta?.provider || job.meta?.engine_meta?.model || job.meta?.engine_meta?.engine || "Scan3D";
-        showToast(`${i18n.t("savedToVault")} (${eng} • ${job.meta?.elapsed_sec || 0} sn)`, 4500);
+        const em = job.meta?.engine_meta || {};
+        const eng = em.provider || em.model || em.engine || "Scan3D";
+        if (em.quality_warning) {
+          showToast(em.quality_warning, 7500);
+        } else if (em.cloud_fallback_reason) {
+          const used = em.frames_used || 1;
+          const sub = em.frames_submitted || used;
+          showToast(`Yerel TripoSR (${used}/${sub} foto) ile tamamlandı • ${job.meta?.elapsed_sec || 0} sn`, 6500);
+        } else {
+          showToast(`${i18n.t("savedToVault")} (${eng} • ${job.meta?.elapsed_sec || 0} sn)`, 4500);
+        }
         refreshVault();
         return;
       }
@@ -512,7 +521,16 @@ function loadLocalMesh(mesh, name) {
 function updateStudioMetaUI(name, stats, engMeta) {
   $("vp-model-name").textContent = name || "Scan3D";
   const engTag = $("vp-engine-tag");
-  const engLabel = engMeta && (engMeta.provider || engMeta.model || engMeta.engine);
+  let engLabel = engMeta && (engMeta.provider || engMeta.model || engMeta.engine);
+  if (engMeta && engMeta.engine === "colmap_openmvs_pro" && engMeta.frames_total) {
+    const reg = engMeta.frames_registered || engMeta.frames_total;
+    engLabel = `COLMAP+MVS (${reg}/${engMeta.frames_total}${engMeta.masked ? " • Maskeli" : ""})`;
+  } else if (engMeta && engMeta.engine === "local_triposr_cpu" && engMeta.cloud_fallback_reason) {
+    const sub = engMeta.frames_submitted || 1;
+    engLabel = sub > 1 ? `TripoSR Yedek (1/${sub} foto)` : "TripoSR (Yerel Yedek)";
+  } else if (engMeta && engMeta.provider && engMeta.views > 1) {
+    engLabel = `${engMeta.provider} (${engMeta.views} açı)`;
+  }
   if (engLabel) {
     engTag.textContent = engLabel;
     engTag.hidden = false;
@@ -520,10 +538,30 @@ function updateStudioMetaUI(name, stats, engMeta) {
     engTag.hidden = true;
   }
 
+  const diagEl = $("studio-diag-banner");
+  if (diagEl) {
+    if (engMeta && engMeta.quality_warning) {
+      diagEl.className = "diag-banner warn";
+      diagEl.textContent = engMeta.quality_warning;
+      diagEl.hidden = false;
+    } else if (engMeta && engMeta.cloud_fallback_reason) {
+      const sub = engMeta.frames_submitted || 1;
+      const prefix = sub > 1 ? `Yerel TripoSR yedeği (${sub} fotoğraftan en net 1'i kullanıldı): ` : "Yerel TripoSR yedeği kullanıldı: ";
+      diagEl.className = "diag-banner info";
+      diagEl.textContent = prefix + engMeta.cloud_fallback_reason;
+      diagEl.hidden = false;
+    } else {
+      diagEl.hidden = true;
+    }
+  }
+
   const wt = $("vp-watertight");
   wt.hidden = false;
-  wt.className = `badge ${stats.watertight ? "ok" : "warn"}`;
-  wt.textContent = stats.watertight ? i18n.t("watertightOk") : i18n.t("watertightWarn");
+  const lowGeom = Boolean(engMeta && engMeta.quality_warning);
+  wt.className = `badge ${stats.watertight && !lowGeom ? "ok" : "warn"}`;
+  wt.textContent = lowGeom
+    ? (state.lang === "tr" ? "Zayıf Geometri" : "Weak Geometry")
+    : (stats.watertight ? i18n.t("watertightOk") : i18n.t("watertightWarn"));
 
   const [w, d, h] = stats.bbox_mm || [0, 0, 0];
   $("m-dims").textContent = `${w.toFixed(1)} × ${d.toFixed(1)} × ${h.toFixed(1)} mm`;
@@ -698,7 +736,7 @@ async function fetchBeaconEndpoints() {
       const res = await fetchWithTimeout(
         BEACON_API_URL,
         { cache: "no-store", headers: { Accept: "application/vnd.github+json" } },
-        4500,
+        7000,
       );
       if (!res.ok) return null;
       const gist = await res.json();
@@ -706,7 +744,7 @@ async function fetchBeaconEndpoints() {
       return rawContent ? JSON.parse(rawContent) : null;
     })(),
     (async () => {
-      const res = await fetchWithTimeout(`${BEACON_RAW_URL}?t=${Date.now()}`, { cache: "no-store" }, 4500);
+      const res = await fetchWithTimeout(`${BEACON_RAW_URL}?t=${Date.now()}`, { cache: "no-store" }, 7000);
       return res.ok ? await res.json() : null;
     })(),
   ]);
@@ -784,7 +822,7 @@ async function checkBackendHealth({ allowDiscover = true, forceDiscover = false 
 
     // 1. Try current endpoint first (same-origin on Kasa/Tunnel, or saved tunnel on GitHub Pages)
     if (!forceDiscover && (!IS_GITHUB_PAGES || state.apiBase)) {
-      const data = await probeHealth(state.apiBase, 3800);
+      const data = await probeHealth(state.apiBase, 7500);
       if (data) {
         state.backendOnline = true;
         state.connecting = false;
@@ -799,7 +837,7 @@ async function checkBackendHealth({ allowDiscover = true, forceDiscover = false 
       const candidates = await fetchBeaconEndpoints();
       for (const cand of candidates) {
         if (!forceDiscover && cand === state.apiBase) continue;
-        const data = await probeHealth(cand, 5500);
+        const data = await probeHealth(cand, 8500);
         if (data) {
           state.apiBase = cand;
           localStorage.setItem("scan3d_api_base", cand);
