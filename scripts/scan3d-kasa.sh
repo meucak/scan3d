@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_DIR="/home/kasa/apps/scan3d"
 COMPOSE_FILE="$APP_DIR/docker-compose.yml"
+STATUS_JSON="$APP_DIR/data/logs/tunnel-status.json"
 LOCAL_URL="http://127.0.0.1:8100"
 LAN_URL="http://192.168.1.100:8100"
 TS_URL="http://100.69.155.110:8100"
@@ -26,19 +27,54 @@ ensure_running() {
 }
 
 print_urls() {
-  local info tunnel
-  info="$(curl -sf --max-time 2 "$HEALTH_URL" 2>/dev/null || true)"
-  tunnel="$(printf '%s' "$info" | python3 -c "import sys,json; d=json.loads(sys.stdin.read() or '{}'); print(d.get('tunnel_url') or '')" 2>/dev/null || true)"
-  echo "Scan3D Stüdyosu hazır:"
+  local tunnel=""
+  if [ -f "$STATUS_JSON" ]; then
+    tunnel="$(python3 -c "import json; d=json.load(open('$STATUS_JSON')); print(d.get('url','') if d.get('ready') else '')" 2>/dev/null || true)"
+  fi
+  echo "Scan3D Stüdyosu hazır (Cihaz Yetkilendirme Aktif):"
   if [ -n "$tunnel" ]; then
     echo "  Telefon (HTTPS): $tunnel"
   fi
   echo "  Yerel (LAN)    : $LAN_URL"
   echo "  Tailscale      : $TS_URL"
   echo "  7/24 PWA       : $PAGES_URL"
+  echo "  Yeni Anahtar   : scan3d key [etiket]"
 }
 
 case "${1:-open}" in
+  key)
+    shift
+    ensure_running
+    REUSABLE=""
+    LABEL=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --reusable|-r) REUSABLE="--reusable" ;;
+        new) ;;
+        *) LABEL="${LABEL:+${LABEL} }$1" ;;
+      esac
+      shift
+    done
+    # shellcheck disable=SC2086
+    docker exec scan3d /opt/venv/bin/python -m backend.auth create-key ${REUSABLE} --label "${LABEL:-Cihaz}"
+    ;;
+  keys)
+    ensure_running
+    docker exec scan3d /opt/venv/bin/python -m backend.auth list-keys
+    ;;
+  devices)
+    ensure_running
+    docker exec scan3d /opt/venv/bin/python -m backend.auth list-devices
+    ;;
+  revoke)
+    shift
+    if [ $# -lt 1 ]; then
+      echo "Kullanım: scan3d revoke <dev_...|key_...|all>" >&2
+      exit 1
+    fi
+    ensure_running
+    docker exec scan3d /opt/venv/bin/python -m backend.auth revoke "$1"
+    ;;
   status|url|urls)
     ensure_running
     print_urls

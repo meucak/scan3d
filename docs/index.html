@@ -495,6 +495,39 @@
         </div>
         <small id="hf-token-status" class="mono muted-txt"></small>
       </div>
+
+      <hr class="modal-sep" />
+      <div class="field">
+        <label>Cihaz Oturumu (Kasa Yetkilendirme)</label>
+        <div class="inline-form">
+          <small id="auth-device-status" class="mono muted-txt" style="flex:1">Kontrol ediliyor...</small>
+          <button type="button" id="btn-open-auth" class="btn primary sm" hidden>Anahtar Gir</button>
+          <button type="button" id="btn-auth-logout" class="btn secondary sm" hidden>Oturumu Kapat</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Kasa Device Authorization Modal -->
+  <div id="modal-auth" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
+    <div class="modal-card compact">
+      <div class="modal-head">
+        <h2 id="auth-title" data-i18n="authTitle">Kasa Cihaz Yetkilendirme</h2>
+        <button type="button" class="icon-btn modal-close" data-close="modal-auth" aria-label="Kapat">✕</button>
+      </div>
+      <p class="modal-desc" data-i18n="authDesc">Bu Scan3D sunucusu anahtar korumalıdır. Kasa terminalinde <code class="mono">scan3d key</code> çalıştırıp aldığınız anahtarı 1 kez girin; cihazınıza kalıcı oturum (cookie) tanımlanır.</p>
+      <form id="form-auth-login" class="panel-group" autocomplete="off">
+        <div class="field">
+          <label for="input-auth-key" data-i18n="authKeyLabel">Kasa Erişim Anahtarı</label>
+          <input id="input-auth-key" type="text" class="mono" placeholder="SC3D-XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
+        </div>
+        <div class="field">
+          <label for="input-device-name" data-i18n="authDevLabel">Cihaz Adı (Opsiyonel)</label>
+          <input id="input-device-name" type="text" maxlength="60" placeholder="Telefonum" />
+        </div>
+        <p id="auth-error" class="auth-err" role="alert" hidden></p>
+        <button type="submit" id="btn-auth-submit" class="btn primary lg full-w" data-i18n="authSubmit">Cihazı Yetkilendir</button>
+      </form>
     </div>
   </div>
 

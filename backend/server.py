@@ -24,6 +24,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .auth import (
+    COOKIE_MAX_AGE,
+    COOKIE_NAME,
+    check_rate_limit,
+    redeem_key_for_device,
+    revoke_device_by_token,
+    verify_device_token,
+)
 from .engines.cloud_ai_engine import run_cloud_ai_3d
 from .engines.colmap_openmvs_engine import (
     colmap_openmvs_available,
@@ -58,7 +66,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -81,6 +89,56 @@ MAX_FILE_BYTES = 14 * 1024 * 1024      # 14 MB per photo
 MAX_VIDEO_BYTES = 120 * 1024 * 1024    # 120 MB for 360° phone walkaround video
 
 app = FastAPI(title="Scan3D Studio v2 API", version=APP_VERSION)
+
+PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/info",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/logout",
+}
+
+
+def _client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if xff:
+        return xff
+    return request.client.host if request.client else "unknown"
+
+
+def _extract_device_token(request: Request) -> Optional[str]:
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok:
+            return tok
+    ck = request.cookies.get(COOKIE_NAME)
+    return ck.strip() if ck else None
+
+
+# Registered BEFORE CORSMiddleware so CORSMiddleware wraps OUTSIDE it -> even 401/429 responses get CORS headers!
+@app.middleware("http")
+async def device_auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if request.method != "OPTIONS" and path.startswith("/api/"):
+        tok = _extract_device_token(request)
+        dev = verify_device_token(tok, client_ip=_client_ip(request))
+        request.state.device = dev
+        if path not in PUBLIC_API_PATHS and dev is None:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "Bu cihaz yetkili değil. Kasa'dan 'scan3d key' ile anahtar oluşturup oturum açın.",
+                    "auth_required": True,
+                },
+            )
+    else:
+        request.state.device = None
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -411,13 +469,27 @@ def _list_scans() -> List[Dict[str, Any]]:
 
 
 @app.get("/api/health")
-def api_health() -> Dict[str, Any]:
+def api_health(request: Request) -> Dict[str, Any]:
+    dev = getattr(request.state, "device", None)
+    tunnel_url, tunnel_ready, tunnel_provider = _get_live_tunnel_status()
+
+    # Unauthenticated callers only receive minimal discovery info — zero internal metadata leaked!
+    if dev is None:
+        return {
+            "ok": True,
+            "app": "scan3d",
+            "version": APP_VERSION,
+            "auth_required": True,
+            "authenticated": False,
+            "tunnel_ready": tunnel_ready,
+            "pages_url": GITHUB_PAGES_URL,
+        }
+
     depth_ok = DepthEstimator.get_instance().available
     tripo_ok = LocalTripoSREngine.get_instance().available
     mvs_ok = colmap_openmvs_available()
     rembg_ok = RembgSegmenter.get_instance("fast").available
     tok = _get_hf_token()
-    tunnel_url, tunnel_ready, tunnel_provider = _get_live_tunnel_status()
     with _beacon_state_lock:
         beacon_synced = bool(_beacon_state["synced"] and _beacon_state["url"] == tunnel_url)
     with _jobs_lock:
@@ -427,6 +499,9 @@ def api_health() -> Dict[str, Any]:
         "ok": True,
         "app": "scan3d",
         "version": APP_VERSION,
+        "auth_required": True,
+        "authenticated": True,
+        "device": dev,
         "model_ready": tripo_ok or depth_ok,
         "triposr_ready": tripo_ok,
         "colmap_openmvs_ready": mvs_ok,
@@ -448,8 +523,75 @@ def api_health() -> Dict[str, Any]:
 
 
 @app.get("/api/info")
-def api_info() -> Dict[str, Any]:
-    return api_health()
+def api_info(request: Request) -> Dict[str, Any]:
+    return api_health(request)
+
+
+class AuthLoginRequest(BaseModel):
+    key: str = Field(..., min_length=4, max_length=128)
+    device_name: str = Field(default="", max_length=80)
+
+
+@app.get("/api/auth/status")
+def api_auth_status(request: Request) -> Dict[str, Any]:
+    dev = getattr(request.state, "device", None)
+    return {
+        "auth_required": True,
+        "authenticated": dev is not None,
+        "device": dev,
+    }
+
+
+@app.post("/api/auth/login")
+def api_auth_login(body: AuthLoginRequest, request: Request) -> JSONResponse:
+    ip = _client_ip(request)
+    allowed, retry_after = check_rate_limit(ip)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={"detail": f"Çok fazla hatalı anahtar denemesi. {retry_after} saniye sonra tekrar deneyin."},
+        )
+
+    sess = redeem_key_for_device(body.key, body.device_name, ip)
+    if sess is None:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Geçersiz veya daha önce kullanılmış Kasa anahtarı."},
+        )
+
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    resp = JSONResponse(
+        content={
+            "ok": True,
+            "authenticated": True,
+            "device_id": sess["device_id"],
+            "device_name": sess["device_name"],
+            "device_token": sess["device_token"],
+        }
+    )
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=sess["device_token"],
+        max_age=COOKIE_MAX_AGE,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request) -> JSONResponse:
+    tok = _extract_device_token(request)
+    revoke_device_by_token(tok)
+    resp = JSONResponse(content={"ok": True, "authenticated": False})
+    resp.delete_cookie(key=COOKIE_NAME, path="/")
+    return resp
 
 
 class SettingsUpdate(BaseModel):

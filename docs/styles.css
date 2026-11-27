@@ -896,3 +896,22 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   color: #FDE68A;
   border-color: #B45309;
 }
+
+/* Locked status pill & auth error (WCAG AAA) */
+.status-pill.locked {
+  border-color: #D97706;
+  background: #FEF3C7;
+  color: #78350F;
+}
+.status-pill.locked .status-dot { background: #D97706; }
+[data-theme="dark"] .status-pill.locked {
+  background: #2D2212;
+  color: #FDE68A;
+  border-color: #B45309;
+}
+.auth-err {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--danger);
+}

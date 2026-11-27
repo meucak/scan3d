@@ -32,27 +32,50 @@ function normalizeServerUrl(raw) {
   }
 }
 
-// Optional remote Kasa backend URL (allows GitHub Pages to auto-pair with live Kasa HTTPS Tunnel!)
+// Optional remote Kasa backend URL & one-time pairing key from QR/link (auto-sanitized from URL bar!)
+let _pendingAuthKey = "";
 function resolveInitialApiBase() {
   const params = new URLSearchParams(window.location.search);
+  let dirty = false;
+  const keyParam = (params.get("key") || "").trim();
+  if (keyParam) {
+    _pendingAuthKey = keyParam;
+    params.delete("key");
+    dirty = true;
+  }
   const qp = params.get("server");
+  let fromQp = "";
   if (qp) {
     const clean = normalizeServerUrl(qp);
     if (clean) {
       localStorage.setItem("scan3d_api_base", clean);
-      // Keep the browser URL / PWA bookmark clean so future visits auto-discover seamlessly
-      try {
-        params.delete("server");
-        const qs = params.toString();
-        const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
-        window.history.replaceState({}, "", nextUrl);
-      } catch (_) {}
-      return clean;
+      fromQp = clean;
     }
+    params.delete("server");
+    dirty = true;
   }
+  if (dirty) {
+    try {
+      const qs = params.toString();
+      const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, "", nextUrl);
+    } catch (_) {}
+  }
+  if (fromQp) return fromQp;
   const saved = normalizeServerUrl(localStorage.getItem("scan3d_api_base") || "");
   if (IS_GITHUB_PAGES) return saved;
   return "";
+}
+
+function guessDeviceName() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Android/i.test(ua)) return "Android Telefon";
+  if (/Macintosh|Mac OS/i.test(ua)) return "Mac";
+  if (/Windows/i.test(ua)) return "Windows PC";
+  if (/Linux/i.test(ua)) return "Linux Masaüstü";
+  return "Tarayıcı";
 }
 
 const state = {
@@ -61,6 +84,10 @@ const state = {
   theme: localStorage.getItem("scan3d_theme") || "light",
   lang: localStorage.getItem("scan3d_lang") || "tr",
   apiBase: resolveInitialApiBase(),
+  deviceToken: (localStorage.getItem("scan3d_device_token") || "").trim(),
+  authRequired: false,
+  authenticated: false,
+  deviceInfo: null,
   connecting: true,
   backendOnline: false,
   serverInfo: null,
@@ -75,6 +102,36 @@ const state = {
 };
 
 const apiUrl = (path) => `${state.apiBase}${path}`;
+const _vaultThumbUrls = [];
+
+function authHeaders(extra = {}) {
+  const h = new Headers(extra);
+  if (state.deviceToken && !h.has("Authorization")) {
+    h.set("Authorization", `Bearer ${state.deviceToken}`);
+  }
+  return h;
+}
+
+async function authFetch(url, opts = {}, timeoutMs = 0) {
+  const merged = {
+    ...opts,
+    headers: authHeaders(opts.headers || {}),
+  };
+  const res = timeoutMs > 0
+    ? await fetchWithTimeout(url, merged, timeoutMs)
+    : await fetch(url, merged);
+  if (res.status === 401 && !String(url).includes("/api/auth/")) {
+    state.authenticated = false;
+    state.deviceInfo = null;
+    if (state.deviceToken) {
+      state.deviceToken = "";
+      localStorage.removeItem("scan3d_device_token");
+    }
+    updateBackendBadge();
+    openAuthModal();
+  }
+  return res;
+}
 const i18n = createTranslator(state.lang);
 
 const worker = new Worker("./js/mesh_worker.js");
@@ -223,13 +280,18 @@ function updateModeUI() {
 function updateBackendBadge() {
   const pill = $("backend-pill");
   const txt = $("backend-pill-text");
-  pill.classList.toggle("online", state.backendOnline);
+  const onlineAuthed = state.backendOnline && (!state.authRequired || state.authenticated);
+  const locked = state.backendOnline && state.authRequired && !state.authenticated;
+  pill.classList.toggle("online", onlineAuthed);
+  pill.classList.toggle("locked", locked);
   pill.classList.toggle("connecting", !state.backendOnline && state.connecting);
-  if (state.backendOnline && state.serverInfo) {
+  if (onlineAuthed && state.serverInfo) {
     const caps = [];
     if (state.serverInfo.triposr_ready) caps.push("TripoSR");
     if (state.serverInfo.colmap_openmvs_ready) caps.push("COLMAP");
     txt.textContent = caps.length ? `Kasa (${caps.join("+")})` : i18n.t("backendOnline");
+  } else if (locked) {
+    txt.textContent = i18n.t("backendLocked");
   } else if (state.connecting) {
     txt.textContent = i18n.t("backendConnecting");
   } else {
@@ -339,10 +401,10 @@ async function handleCaptureFrame() {
     }
     renderFilmstrip();
 
-    if (state.mode === "turntable" && state.backendOnline) {
+    if (state.mode === "turntable" && state.backendOnline && (!state.authRequired || state.authenticated)) {
       const fd = new FormData();
       fd.append("file", fr.blob, "pose.jpg");
-      fetch(apiUrl("/api/pose/check"), { method: "POST", body: fd })
+      authFetch(apiUrl("/api/pose/check"), { method: "POST", body: fd })
         .then((r) => r.json())
         .then((res) => {
           fr.matInfo = res;
@@ -397,6 +459,11 @@ async function handleBuild3D() {
     openPairModal();
     return;
   }
+  if (state.authRequired && !state.authenticated) {
+    showToast(i18n.t("needAuth"), 4500);
+    openAuthModal();
+    return;
+  }
 
   if (state.mode === "photogrammetry" && !state.videoFile && state.frames.length < 5) {
     showToast(i18n.t("needMoreMvs"), 4000);
@@ -436,7 +503,7 @@ async function runServerReconstruction() {
     fd.append("smooth_iters", $("opt-smooth").value);
     fd.append("angles_json", JSON.stringify(state.frames.map((f) => f.angleDeg ?? null)));
 
-    const res = await fetch(apiUrl("/api/scans"), { method: "POST", body: fd });
+    const res = await authFetch(apiUrl("/api/scans"), { method: "POST", body: fd });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
       throw new Error(err.detail || "Sunucu hatası");
@@ -448,7 +515,7 @@ async function runServerReconstruction() {
       await new Promise((r) => setTimeout(r, pollFails ? 1500 : 650));
       let job;
       try {
-        const jr = await fetchWithTimeout(apiUrl(`/api/jobs/${job_id}`), { cache: "no-store" }, 10000);
+        const jr = await authFetch(apiUrl(`/api/jobs/${job_id}`), { cache: "no-store" }, 10000);
         if (!jr.ok) throw new Error(`HTTP ${jr.status}`);
         job = await jr.json();
         pollFails = 0;
@@ -496,9 +563,9 @@ async function runServerReconstruction() {
 }
 
 async function loadServerScan(scanId, preMeta = null) {
-  const meta = preMeta || await (await fetch(apiUrl(`/api/scans/${scanId}`))).json();
+  const meta = preMeta || await (await authFetch(apiUrl(`/api/scans/${scanId}`))).json();
   const rev = meta.revision || 1;
-  const binRes = await fetch(apiUrl(`/api/scans/${scanId}/preview.sc3d?r=${rev}`));
+  const binRes = await authFetch(apiUrl(`/api/scans/${scanId}/preview.sc3d?r=${rev}`));
   if (!binRes.ok) throw new Error("Mesh indirilemedi");
   const buf = await binRes.arrayBuffer();
   const mesh = await workerCall("parse_sc3d", { buffer: buf }, [buf]);
@@ -570,6 +637,26 @@ function updateStudioMetaUI(name, stats, engMeta) {
   $("m-pla").textContent = `~${(stats.est_pla_grams || 0).toFixed(1)} g`;
 }
 
+async function downloadServerExport(scanId, fmt, safeName) {
+  try {
+    showToast(`.${fmt.toUpperCase()} indiriliyor...`);
+    const res = await authFetch(apiUrl(`/api/scans/${scanId}/export/${fmt}`));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeName}.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`.${fmt.toUpperCase()} hazırlandı (${(blob.size / 1024).toFixed(0)} KB)`);
+  } catch (err) {
+    showToast(`İndirme hatası: ${err.message}`);
+  }
+}
+
 async function handleExport(fmt) {
   if (!state.currentMesh && !state.currentScanId) {
     showToast("Önce bir 3D tarama oluşturun veya örnek modeli açın.");
@@ -577,14 +664,8 @@ async function handleExport(fmt) {
   }
   const safeName = ((state.currentMeta && state.currentMeta.name) || "scan3d_model").replace(/[^a-zA-Z0-9._-]+/g, "_");
 
-  if (state.currentScanId && state.backendOnline) {
-    const a = document.createElement("a");
-    a.href = apiUrl(`/api/scans/${state.currentScanId}/export/${fmt}`);
-    a.download = `${safeName}.${fmt}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    showToast(`.${fmt.toUpperCase()} indiriliyor...`);
+  if (state.currentScanId && state.backendOnline && (!state.authRequired || state.authenticated)) {
+    await downloadServerExport(state.currentScanId, fmt, safeName);
     return;
   }
 
@@ -625,7 +706,7 @@ async function handleServerEdit(payload) {
 
   try {
     showProgress(true, 45, "Geometri işleniyor...");
-    const res = await fetch(apiUrl(`/api/scans/${state.currentScanId}/edit`), {
+    const res = await authFetch(apiUrl(`/api/scans/${state.currentScanId}/edit`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -642,19 +723,21 @@ async function handleServerEdit(payload) {
 }
 
 async function refreshVault() {
-  if (!state.backendOnline) {
+  if (!state.backendOnline || (state.authRequired && !state.authenticated)) {
     $("vault-grid").innerHTML = "";
     $("vault-empty").hidden = false;
     return;
   }
   try {
-    const res = await fetch(apiUrl("/api/scans"));
+    const res = await authFetch(apiUrl("/api/scans"));
+    if (!res.ok) return;
     const data = await res.json();
     state.scans = data.scans || [];
     const badge = $("vault-badge");
     badge.textContent = String(state.scans.length);
     badge.hidden = state.scans.length === 0;
 
+    while (_vaultThumbUrls.length) URL.revokeObjectURL(_vaultThumbUrls.pop());
     const grid = $("vault-grid");
     grid.innerHTML = "";
     $("vault-empty").hidden = state.scans.length > 0;
@@ -664,9 +747,10 @@ async function refreshVault() {
       card.className = "vault-card";
       const [w, d, h] = (sc.stats && sc.stats.bbox_mm) || [0, 0, 0];
       const engName = (sc.engine_meta && (sc.engine_meta.provider || sc.engine_meta.model || sc.engine_meta.engine)) || sc.mode;
+      const safeName = (sc.name || sc.id).replace(/[^a-zA-Z0-9._-]+/g, "_");
       card.innerHTML = `
         <div class="vault-thumb">
-          ${sc.has_thumb ? `<img src="${apiUrl(`/api/scans/${sc.id}/thumb.jpg`)}" alt="${escapeHtml(sc.name)}" loading="lazy" />` : `<span class="mono">3D</span>`}
+          ${sc.has_thumb ? `<img data-thumb-id="${sc.id}" alt="${escapeHtml(sc.name)}" loading="lazy" />` : `<span class="mono">3D</span>`}
         </div>
         <div class="vault-body">
           <h3>${escapeHtml(sc.name)}</h3>
@@ -674,20 +758,35 @@ async function refreshVault() {
           <div class="vault-meta">${escapeHtml(engName)}</div>
           <div class="vault-actions">
             <button type="button" class="btn primary sm" data-open="${sc.id}">${i18n.t("openScan")}</button>
-            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/stl`)}" download>STL</a>
-            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/3mf`)}" download>3MF</a>
-            <a class="btn secondary sm" href="${apiUrl(`/api/scans/${sc.id}/export/glb`)}" download>GLB</a>
+            <button type="button" class="btn secondary sm" data-vexp="stl">STL</button>
+            <button type="button" class="btn secondary sm" data-vexp="3mf">3MF</button>
+            <button type="button" class="btn secondary sm" data-vexp="glb">GLB</button>
             <button type="button" class="btn ghost sm" data-del="${sc.id}">${i18n.t("deleteScan")}</button>
           </div>
         </div>
       `;
+      if (sc.has_thumb) {
+        const imgEl = card.querySelector("img[data-thumb-id]");
+        authFetch(apiUrl(`/api/scans/${sc.id}/thumb.jpg`))
+          .then((r) => (r.ok ? r.blob() : null))
+          .then((blob) => {
+            if (!blob || !imgEl) return;
+            const u = URL.createObjectURL(blob);
+            _vaultThumbUrls.push(u);
+            imgEl.src = u;
+          })
+          .catch(() => {});
+      }
+      card.querySelectorAll("[data-vexp]").forEach((btn) => {
+        btn.onclick = () => downloadServerExport(sc.id, btn.getAttribute("data-vexp"), safeName);
+      });
       card.querySelector(`[data-open="${sc.id}"]`).onclick = async () => {
         await loadServerScan(sc.id, sc);
         switchView("studio");
       };
       card.querySelector(`[data-del="${sc.id}"]`).onclick = async () => {
         if (!confirm(i18n.t("confirmDelete"))) return;
-        await fetch(apiUrl(`/api/scans/${sc.id}`), { method: "DELETE" });
+        await authFetch(apiUrl(`/api/scans/${sc.id}`), { method: "DELETE" });
         refreshVault();
       };
       grid.appendChild(card);
@@ -711,7 +810,11 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
 
 async function probeHealth(baseUrl, timeoutMs = 4200) {
   try {
-    const res = await fetchWithTimeout(`${baseUrl}/api/health`, { cache: "no-store" }, timeoutMs);
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/health`,
+      { cache: "no-store", headers: authHeaders() },
+      timeoutMs,
+    );
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.ok === true) return data;
@@ -719,38 +822,145 @@ async function probeHealth(baseUrl, timeoutMs = 4200) {
   return null;
 }
 
+function applyHealthResult(data) {
+  state.backendOnline = true;
+  state.connecting = false;
+  state.serverInfo = data;
+  state.authRequired = Boolean(data.auth_required);
+  state.authenticated = data.auth_required ? Boolean(data.authenticated) : true;
+  state.deviceInfo = data.device || null;
+  if (state.authRequired && !state.authenticated && state.deviceToken) {
+    // Stored token was revoked on Kasa — purge it cleanly
+    state.deviceToken = "";
+    localStorage.removeItem("scan3d_device_token");
+  }
+  updateBackendBadge();
+}
+
+function openAuthModal(prefillKey = "") {
+  const modal = $("modal-auth");
+  if (!modal) return;
+  modal.hidden = false;
+  const errEl = $("auth-error");
+  if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+  const devInput = $("input-device-name");
+  if (devInput && !devInput.value.trim()) devInput.value = guessDeviceName();
+  const keyInput = $("input-auth-key");
+  if (keyInput) {
+    if (prefillKey) keyInput.value = prefillKey;
+    setTimeout(() => keyInput.focus(), 50);
+  }
+}
+
+async function submitAuthKey(rawKey, deviceName = "") {
+  const key = String(rawKey || "").trim();
+  const errEl = $("auth-error");
+  const btn = $("btn-auth-submit");
+  if (!key) return false;
+  if (errEl) errEl.hidden = true;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetchWithTimeout(
+      apiUrl("/api/auth/login"),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, device_name: deviceName || guessDeviceName() }),
+      },
+      10000,
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      const msg = data.detail || `Giriş başarısız (HTTP ${res.status})`;
+      if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      return false;
+    }
+    if (data.device_token) {
+      state.deviceToken = data.device_token;
+      localStorage.setItem("scan3d_device_token", data.device_token);
+    }
+    state.authenticated = true;
+    state.deviceInfo = { device_id: data.device_id, device_name: data.device_name };
+    $("input-auth-key").value = "";
+    $("modal-auth").hidden = true;
+    await checkBackendHealth({ allowDiscover: false });
+    showToast(i18n.t("authSuccess"), 3800);
+    await refreshVault();
+    if (state.scans.length > 0) {
+      await loadServerScan(state.scans[0].id, state.scans[0]).catch(() => {});
+    }
+    return true;
+  } catch (err) {
+    if (errEl) { errEl.textContent = `Sunucuya erişilemedi: ${err.message}`; errEl.hidden = false; }
+    return false;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function logoutDevice() {
+  try {
+    await fetchWithTimeout(apiUrl("/api/auth/logout"), { method: "POST", headers: authHeaders() }, 5000);
+  } catch (_) {}
+  state.deviceToken = "";
+  localStorage.removeItem("scan3d_device_token");
+  state.authenticated = false;
+  state.deviceInfo = null;
+  state.scans = [];
+  $("vault-grid").innerHTML = "";
+  $("vault-badge").hidden = true;
+  await checkBackendHealth({ allowDiscover: false });
+  renderPairModalState();
+  showToast(i18n.t("authLoggedOut"), 3200);
+  $("modal-pair").hidden = true;
+  openAuthModal();
+}
+
 async function fetchBeaconEndpoints() {
-  const entries = [];
-  const collect = (obj) => {
-    if (!obj || typeof obj !== "object") return;
+  const extract = (obj) => {
+    if (!obj || typeof obj !== "object") return [];
     const ts = Date.parse(obj.updated_at || "") || 0;
+    const out = [];
     for (const key of ["tunnel_url", "alt_tunnel_url"]) {
       const u = normalizeServerUrl(obj[key]);
-      if (u && u.startsWith("https://")) entries.push({ url: u, ts });
+      if (u && u.startsWith("https://")) out.push({ url: u, ts });
     }
+    return out;
   };
 
-  // Query GitHub Gist API (0s fresh) and Raw CDN (immune to mobile CGNAT 60/hr API rate-limit) in parallel
-  const [apiRes, rawRes] = await Promise.allSettled([
-    (async () => {
-      const res = await fetchWithTimeout(
-        BEACON_API_URL,
-        { cache: "no-store", headers: { Accept: "application/vnd.github+json" } },
-        7000,
-      );
-      if (!res.ok) return null;
-      const gist = await res.json();
-      const rawContent = gist?.files?.["scan3d-beacon.json"]?.content;
-      return rawContent ? JSON.parse(rawContent) : null;
-    })(),
-    (async () => {
-      const res = await fetchWithTimeout(`${BEACON_RAW_URL}?t=${Date.now()}`, { cache: "no-store" }, 7000);
-      return res.ok ? await res.json() : null;
-    })(),
+  const fetchApi = (async () => {
+    const res = await fetchWithTimeout(
+      BEACON_API_URL,
+      { cache: "no-store", headers: { Accept: "application/vnd.github+json" } },
+      10000,
+    );
+    if (!res.ok) return [];
+    const gist = await res.json();
+    const rawContent = gist?.files?.["scan3d-beacon.json"]?.content;
+    return rawContent ? extract(JSON.parse(rawContent)) : [];
+  })().catch(() => []);
+
+  const fetchRaw = (async () => {
+    const res = await fetchWithTimeout(`${BEACON_RAW_URL}?t=${Date.now()}`, { cache: "no-store" }, 10000);
+    return res.ok ? extract(await res.json()) : [];
+  })().catch(() => []);
+
+  // Fast-path: return immediately as soon as API succeeds, or wait <=1s for API if Raw finishes first
+  const firstApi = await Promise.race([
+    fetchApi.then((r) => (r.length ? { src: "api", items: r } : null)),
+    fetchRaw.then((r) => (r.length ? { src: "raw", items: r } : null)),
   ]);
 
-  if (apiRes.status === "fulfilled" && apiRes.value) collect(apiRes.value);
-  if (rawRes.status === "fulfilled" && rawRes.value) collect(rawRes.value);
+  let entries = [];
+  if (firstApi && firstApi.src === "api") {
+    entries = firstApi.items;
+  } else {
+    const [a, b] = await Promise.all([
+      Promise.race([fetchApi, new Promise((r) => setTimeout(() => r([]), firstApi ? 900 : 10500))]),
+      fetchRaw,
+    ]);
+    entries = [...(a || []), ...(b || [])];
+  }
 
   entries.sort((a, b) => b.ts - a.ts);
   const urls = [];
@@ -786,9 +996,32 @@ function renderPairModalState() {
 
   const hintEl = $("pair-conn-hint");
   if (hintEl) {
-    hintEl.textContent = state.backendOnline
-      ? `✓ Bağlı: ${state.apiBase || window.location.origin}`
-      : "Kasa sunucusu aranıyor — Kasa açıksa 'Otomatik Bul' ile anında bağlanır.";
+    if (!state.backendOnline) {
+      hintEl.textContent = "Kasa sunucusu aranıyor — Kasa açıksa 'Otomatik Bul' ile anında bağlanır.";
+    } else if (state.authRequired && !state.authenticated) {
+      hintEl.textContent = "🔒 Kasa bulundu, cihaz yetkilendirmesi gerekiyor (scan3d key).";
+    } else {
+      hintEl.textContent = `✓ Bağlı: ${state.apiBase || window.location.origin}`;
+    }
+  }
+
+  const devStatusEl = $("auth-device-status");
+  const openAuthBtn = $("btn-open-auth");
+  const logoutBtn = $("btn-auth-logout");
+  if (devStatusEl && openAuthBtn && logoutBtn) {
+    if (state.authenticated && state.deviceInfo) {
+      devStatusEl.textContent = `✓ Yetkili: ${state.deviceInfo.device_name} (${state.deviceInfo.device_id})`;
+      openAuthBtn.hidden = true;
+      logoutBtn.hidden = false;
+    } else if (state.backendOnline && state.authRequired) {
+      devStatusEl.textContent = "🔒 Yetkisiz — Kasa anahtarı gerekli";
+      openAuthBtn.hidden = false;
+      logoutBtn.hidden = true;
+    } else {
+      devStatusEl.textContent = "Kasa bağlantısı bekleniyor";
+      openAuthBtn.hidden = true;
+      logoutBtn.hidden = true;
+    }
   }
 }
 
@@ -799,13 +1032,15 @@ async function openPairModal() {
   await checkBackendHealth({ allowDiscover: true });
   renderPairModalState();
 
-  if (state.backendOnline) {
+  if (state.backendOnline && (!state.authRequired || state.authenticated)) {
     try {
-      const sr = await (await fetchWithTimeout(apiUrl("/api/settings"), { cache: "no-store" }, 4000)).json();
+      const sr = await (await authFetch(apiUrl("/api/settings"), { cache: "no-store" }, 4000)).json();
       $("hf-token-status").textContent = sr.has_hf_token
         ? `✓ HF Token kayıtlı (${sr.hf_token_hint})`
-        : "Kayıtlı token yok (Anonim GPU + Sınırsız Yerel TripoSR aktif)";
+        : "Kayıtlı token yok (Ücretsiz HF Token ile 4-açı GPU aktif olur)";
     } catch (_) {}
+  } else if (state.backendOnline && state.authRequired) {
+    $("hf-token-status").textContent = "Önce Kasa erişim anahtarı ile cihazı yetkilendirin.";
   } else {
     $("hf-token-status").textContent = "Önce Kasa sunucusuna bağlanın.";
   }
@@ -824,10 +1059,7 @@ async function checkBackendHealth({ allowDiscover = true, forceDiscover = false 
     if (!forceDiscover && (!IS_GITHUB_PAGES || state.apiBase)) {
       const data = await probeHealth(state.apiBase, 7500);
       if (data) {
-        state.backendOnline = true;
-        state.connecting = false;
-        state.serverInfo = data;
-        updateBackendBadge();
+        applyHealthResult(data);
         return true;
       }
     }
@@ -841,10 +1073,7 @@ async function checkBackendHealth({ allowDiscover = true, forceDiscover = false 
         if (data) {
           state.apiBase = cand;
           localStorage.setItem("scan3d_api_base", cand);
-          state.backendOnline = true;
-          state.connecting = false;
-          state.serverInfo = data;
-          updateBackendBadge();
+          applyHealthResult(data);
           return true;
         }
       }
@@ -1014,19 +1243,35 @@ function bindEvents() {
     btn.addEventListener("click", () => handleExport(btn.getAttribute("data-export")));
   });
 
-  // Phone Pairing + Server URL + Auto-Discovery + HF Token Settings
+  // Phone Pairing + Server URL + Auto-Discovery + Device Auth + HF Token Settings
   $("backend-pill").addEventListener("click", async () => {
     if (!state.backendOnline) {
       showToast(i18n.t("backendConnecting"), 2200);
       const ok = await checkBackendHealth({ allowDiscover: true, forceDiscover: true });
       if (ok) {
+        if (state.authRequired && !state.authenticated) {
+          openAuthModal();
+          return;
+        }
         showToast(i18n.t("reconnected"), 3200);
         refreshVault();
         return;
       }
+    } else if (state.authRequired && !state.authenticated) {
+      openAuthModal();
+      return;
     }
     openPairModal();
   });
+  $("form-auth-login").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submitAuthKey($("input-auth-key").value, $("input-device-name").value);
+  });
+  $("btn-open-auth").addEventListener("click", () => {
+    $("modal-pair").hidden = true;
+    openAuthModal();
+  });
+  $("btn-auth-logout").addEventListener("click", logoutDevice);
   $("btn-pair-phone").addEventListener("click", openPairModal);
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => { $(btn.getAttribute("data-close")).hidden = true; });
@@ -1090,8 +1335,9 @@ function bindEvents() {
   }, 15000);
   $("btn-save-token").addEventListener("click", async () => {
     if (!state.backendOnline) { showToast(i18n.t("needBackend")); return; }
+    if (state.authRequired && !state.authenticated) { showToast(i18n.t("needAuth")); openAuthModal(); return; }
     const tok = $("input-hf-token").value.trim();
-    const res = await fetch(apiUrl("/api/settings"), {
+    const res = await authFetch(apiUrl("/api/settings"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ hf_token: tok }),
@@ -1106,7 +1352,10 @@ function bindEvents() {
     }
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") $("modal-pair").hidden = true;
+    if (e.key === "Escape") {
+      $("modal-pair").hidden = true;
+      $("modal-auth").hidden = true;
+    }
   });
   window.addEventListener("resize", () => viewport.resize());
 }
@@ -1122,7 +1371,16 @@ async function init() {
   }
 
   const online = await checkBackendHealth();
-  if (online) {
+  if (online && state.authRequired && !state.authenticated && _pendingAuthKey) {
+    const keyToUse = _pendingAuthKey;
+    _pendingAuthKey = "";
+    const redeemed = await submitAuthKey(keyToUse, guessDeviceName());
+    if (!redeemed) openAuthModal(keyToUse);
+  } else if (online && state.authRequired && !state.authenticated) {
+    openAuthModal();
+  }
+
+  if (online && (!state.authRequired || state.authenticated)) {
     await refreshVault();
     if (state.scans.length > 0) {
       await loadServerScan(state.scans[0].id, state.scans[0]).catch(() => loadDemoModel());
