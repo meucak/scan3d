@@ -66,7 +66,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -131,8 +131,12 @@ async def device_auth_middleware(request: Request, call_next):
             return JSONResponse(
                 status_code=401,
                 content={
-                    "detail": "Bu cihaz yetkili değil. Kasa'dan 'scan3d key' ile anahtar oluşturup oturum açın.",
+                    "detail": (
+                        "Bu cihaz yetkili değil. Kasa'da 'scan3d key' çalıştırıp QR kodu okutun "
+                        "veya anahtarı girin (anahtar kutusu görünmüyorsa sayfayı yenileyin)."
+                    ),
                     "auth_required": True,
+                    "server_version": APP_VERSION,
                 },
             )
     else:
@@ -1078,12 +1082,19 @@ def api_delete_scan(scan_id: str) -> Dict[str, Any]:
     return {"ok": True, "deleted": scan_id}
 
 
+_NO_CACHE_EXTS = {".html", ".js", ".css", ".webmanifest"}
+
+
 @app.get("/")
 def serve_index():
     idx = DOCS_DIR / "index.html"
     if not idx.exists():
         raise HTTPException(status_code=404, detail="Frontend henüz derlenmedi.")
-    return FileResponse(idx, media_type="text/html; charset=utf-8")
+    return FileResponse(
+        idx,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 @app.get("/{filepath:path}")
@@ -1094,8 +1105,13 @@ def serve_static(filepath: str):
     if DOCS_DIR.resolve() not in clean.parents and clean != DOCS_DIR.resolve():
         raise HTTPException(status_code=403, detail="Erişim reddedildi.")
     if clean.is_file():
-        return FileResponse(clean)
+        hdrs = {"Cache-Control": "no-cache, must-revalidate"} if clean.suffix.lower() in _NO_CACHE_EXTS else None
+        return FileResponse(clean, headers=hdrs)
     idx = DOCS_DIR / "index.html"
     if idx.exists():
-        return FileResponse(idx, media_type="text/html; charset=utf-8")
+        return FileResponse(
+            idx,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
     raise HTTPException(status_code=404, detail="Dosya bulunamadı.")

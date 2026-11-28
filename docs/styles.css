@@ -915,3 +915,63 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   font-weight: 600;
   color: var(--danger);
 }
+
+/* Persistent Inline Auth Banner (WCAG AAA contrast in Light & Dark) */
+.auth-banner {
+  flex-shrink: 0;
+  background: #FFF7E6;
+  border-bottom: 1.5px solid #D97706;
+  color: #141517;
+  padding: 10px 16px;
+}
+.auth-banner[hidden] { display: none; }
+[data-theme="dark"] .auth-banner {
+  background: #241C10;
+  border-bottom-color: #B45309;
+  color: #F8FAFC;
+}
+.auth-banner-inner {
+  max-width: 1200px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+.auth-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.auth-banner-copy strong {
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+.auth-banner-copy span {
+  font-size: 0.78rem;
+  color: #4A2B09;
+}
+[data-theme="dark"] .auth-banner-copy span {
+  color: #FDE68A;
+}
+.auth-banner-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.auth-banner-form input {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface);
+  color: var(--ink);
+  border-color: #D97706;
+}
+.auth-banner .auth-err {
+  width: 100%;
+}
+#form-pair-auth[hidden] { display: none; }

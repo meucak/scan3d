@@ -4,17 +4,19 @@
  * Real C++ COLMAP 4.3 + OpenMVS 2.4 Photogrammetry (Photos or 360° Phone Video),
  * AI-Segmented Metric ArUco Turntable, and 2.5D Depth Relief.
  */
-import { createTranslator } from "./i18n.js";
-import { renderQrSvg } from "./qr.js";
-import { ScanViewport } from "./engine3d.js";
-import { CameraCaptureEngine, normalizeImageFile } from "./camera.js";
+import { createTranslator } from "./i18n.js?v=2.4.0";
+import { renderQrSvg } from "./qr.js?v=2.4.0";
+import { ScanViewport } from "./engine3d.js?v=2.4.0";
+import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.4.0";
 
 const $ = (id) => document.getElementById(id);
 
+const CLIENT_VERSION = "2.4.0";
 const BEACON_GIST_ID = "95654b9479d12eba4218c62504ab0cdf";
 const BEACON_API_URL = `https://api.github.com/gists/${BEACON_GIST_ID}`;
 const BEACON_RAW_URL = `https://gist.githubusercontent.com/meucak/${BEACON_GIST_ID}/raw/scan3d-beacon.json`;
 const IS_GITHUB_PAGES = window.location.hostname.endsWith("github.io");
+const IS_EPHEMERAL_TUNNEL = /(?:trycloudflare\.com|lhr\.life)$/i.test(window.location.hostname);
 
 function normalizeServerUrl(raw) {
   let s = String(raw || "").trim().replace(/\/+$/, "");
@@ -52,6 +54,10 @@ function resolveInitialApiBase() {
       fromQp = clean;
     }
     params.delete("server");
+    dirty = true;
+  }
+  if (params.has("v")) {
+    params.delete("v");
     dirty = true;
   }
   if (dirty) {
@@ -128,13 +134,14 @@ async function authFetch(url, opts = {}, timeoutMs = 0) {
       localStorage.removeItem("scan3d_device_token");
     }
     updateBackendBadge();
+    updateAuthBanner();
     openAuthModal();
   }
   return res;
 }
 const i18n = createTranslator(state.lang);
 
-const worker = new Worker("./js/mesh_worker.js");
+const worker = new Worker("./js/mesh_worker.js?v=2.4.0");
 let _rpcSeq = 1;
 const _rpcMap = new Map();
 worker.onmessage = (ev) => {
@@ -822,7 +829,52 @@ async function probeHealth(baseUrl, timeoutMs = 4200) {
   return null;
 }
 
+let _lastHealthCheckTs = 0;
+
+function compareSemver(a, b) {
+  const pa = String(a || "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+function maybeRefreshForServerVersion(serverVersion) {
+  if (!serverVersion || compareSemver(serverVersion, CLIENT_VERSION) <= 0) return;
+  const prog = $("modal-progress");
+  if (prog && !prog.hidden) return; // Never interrupt an active 3D reconstruction
+  try {
+    if (sessionStorage.getItem("scan3d_reloaded_for") === serverVersion) return;
+    sessionStorage.setItem("scan3d_reloaded_for", serverVersion);
+  } catch (_) {
+    return;
+  }
+  const reloadNow = () => {
+    const u = new URL(window.location.href);
+    u.searchParams.set("v", serverVersion);
+    window.location.replace(u.toString());
+  };
+  if ("caches" in window) {
+    caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k)))).finally(reloadNow);
+  } else {
+    reloadNow();
+  }
+}
+
+function updateAuthBanner() {
+  const banner = $("auth-banner");
+  if (!banner) return;
+  const show = state.backendOnline && state.authRequired && !state.authenticated;
+  banner.hidden = !show;
+  if (!show) {
+    const errEl = $("banner-auth-error");
+    if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+  }
+}
+
 function applyHealthResult(data) {
+  _lastHealthCheckTs = Date.now();
   state.backendOnline = true;
   state.connecting = false;
   state.serverInfo = data;
@@ -835,6 +887,10 @@ function applyHealthResult(data) {
     localStorage.removeItem("scan3d_device_token");
   }
   updateBackendBadge();
+  updateAuthBanner();
+  const pairModal = $("modal-pair");
+  if (pairModal && !pairModal.hidden) renderPairModalState();
+  maybeRefreshForServerVersion(data.version);
 }
 
 function openAuthModal(prefillKey = "") {
@@ -852,14 +908,21 @@ function openAuthModal(prefillKey = "") {
   }
 }
 
-async function submitAuthKey(rawKey, deviceName = "") {
+async function submitAuthKey(rawKey, deviceName = "", ui = {}) {
   const key = String(rawKey || "").trim();
-  const errEl = $("auth-error");
-  const btn = $("btn-auth-submit");
+  const errEl = ui.errEl || $("auth-error");
+  const btn = ui.btnEl || $("btn-auth-submit");
   if (!key) return false;
-  if (errEl) errEl.hidden = true;
+  if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
   if (btn) btn.disabled = true;
   try {
+    if (!state.backendOnline) {
+      const found = await checkBackendHealth({ allowDiscover: true, forceDiscover: true });
+      if (!found) {
+        if (errEl) { errEl.textContent = "Kasa sunucusuna ulaşılamadı — Kasa'nın açık olduğundan emin olun."; errEl.hidden = false; }
+        return false;
+      }
+    }
     const res = await fetchWithTimeout(
       apiUrl("/api/auth/login"),
       {
@@ -881,9 +944,18 @@ async function submitAuthKey(rawKey, deviceName = "") {
     }
     state.authenticated = true;
     state.deviceInfo = { device_id: data.device_id, device_name: data.device_name };
-    $("input-auth-key").value = "";
+    for (const id of ["input-auth-key", "input-banner-auth-key", "input-pair-auth-key"]) {
+      const inp = $(id);
+      if (inp) inp.value = "";
+    }
+    for (const id of ["auth-error", "banner-auth-error", "pair-auth-error"]) {
+      const el = $(id);
+      if (el) { el.hidden = true; el.textContent = ""; }
+    }
     $("modal-auth").hidden = true;
+    updateAuthBanner();
     await checkBackendHealth({ allowDiscover: false });
+    renderPairModalState();
     showToast(i18n.t("authSuccess"), 3800);
     await refreshVault();
     if (state.scans.length > 0) {
@@ -910,6 +982,7 @@ async function logoutDevice() {
   $("vault-grid").innerHTML = "";
   $("vault-badge").hidden = true;
   await checkBackendHealth({ allowDiscover: false });
+  updateAuthBanner();
   renderPairModalState();
   showToast(i18n.t("authLoggedOut"), 3200);
   $("modal-pair").hidden = true;
@@ -1006,20 +1079,20 @@ function renderPairModalState() {
   }
 
   const devStatusEl = $("auth-device-status");
-  const openAuthBtn = $("btn-open-auth");
+  const pairForm = $("form-pair-auth");
   const logoutBtn = $("btn-auth-logout");
-  if (devStatusEl && openAuthBtn && logoutBtn) {
+  if (devStatusEl && pairForm && logoutBtn) {
     if (state.authenticated && state.deviceInfo) {
       devStatusEl.textContent = `✓ Yetkili: ${state.deviceInfo.device_name} (${state.deviceInfo.device_id})`;
-      openAuthBtn.hidden = true;
+      pairForm.hidden = true;
       logoutBtn.hidden = false;
     } else if (state.backendOnline && state.authRequired) {
-      devStatusEl.textContent = "🔒 Yetkisiz — Kasa anahtarı gerekli";
-      openAuthBtn.hidden = false;
+      devStatusEl.textContent = "🔒 Yetkisiz — Kasa anahtarını aşağıya girin (scan3d key)";
+      pairForm.hidden = false;
       logoutBtn.hidden = true;
     } else {
-      devStatusEl.textContent = "Kasa bağlantısı bekleniyor";
-      openAuthBtn.hidden = true;
+      devStatusEl.textContent = "Kasa anahtarını (scan3d key) aşağıya yapıştırıp yetkilendirin";
+      pairForm.hidden = false;
       logoutBtn.hidden = true;
     }
   }
@@ -1265,11 +1338,24 @@ function bindEvents() {
   });
   $("form-auth-login").addEventListener("submit", async (e) => {
     e.preventDefault();
-    await submitAuthKey($("input-auth-key").value, $("input-device-name").value);
+    await submitAuthKey($("input-auth-key").value, $("input-device-name").value, {
+      errEl: $("auth-error"),
+      btnEl: $("btn-auth-submit"),
+    });
   });
-  $("btn-open-auth").addEventListener("click", () => {
-    $("modal-pair").hidden = true;
-    openAuthModal();
+  $("form-banner-auth").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submitAuthKey($("input-banner-auth-key").value, guessDeviceName(), {
+      errEl: $("banner-auth-error"),
+      btnEl: $("btn-banner-auth-submit"),
+    });
+  });
+  $("form-pair-auth").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submitAuthKey($("input-pair-auth-key").value, guessDeviceName(), {
+      errEl: $("pair-auth-error"),
+      btnEl: $("btn-pair-auth-submit"),
+    });
   });
   $("btn-auth-logout").addEventListener("click", logoutDevice);
   $("btn-pair-phone").addEventListener("click", openPairModal);
@@ -1319,10 +1405,13 @@ function bindEvents() {
       });
     }
   });
+  let _swReg = null;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !state.backendOnline) {
+    if (document.hidden) return;
+    if (_swReg) _swReg.update().catch(() => {});
+    if (!state.backendOnline || (Date.now() - _lastHealthCheckTs) > 45000) {
       checkBackendHealth({ allowDiscover: true }).then((ok) => {
-        if (ok) refreshVault();
+        if (ok && (!state.authRequired || state.authenticated)) refreshVault();
       });
     }
   });
@@ -1333,6 +1422,7 @@ function bindEvents() {
       });
     }
   }, 15000);
+  window._setSwReg = (reg) => { _swReg = reg; };
   $("btn-save-token").addEventListener("click", async () => {
     if (!state.backendOnline) { showToast(i18n.t("needBackend")); return; }
     if (state.authRequired && !state.authenticated) { showToast(i18n.t("needAuth")); openAuthModal(); return; }
@@ -1366,8 +1456,32 @@ async function init() {
   applyI18n();
   bindEvents();
 
-  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-    navigator.serviceWorker.register("./sw.js").then((reg) => reg.update().catch(() => {})).catch(() => {});
+  if ("serviceWorker" in navigator) {
+    if (IS_EPHEMERAL_TUNNEL) {
+      // Never trap ephemeral tunnel origins in stale offline SW cache
+      navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister())).catch(() => {});
+    } else if (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1") {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!hadController || swReloading) return;
+        const prog = $("modal-progress");
+        if (prog && !prog.hidden) return;
+        try {
+          const last = Number(sessionStorage.getItem("scan3d_sw_reload_ts") || "0");
+          if (Date.now() - last < 15000) return; // Prevent CDN edge-skew reload ping-pong
+          sessionStorage.setItem("scan3d_sw_reload_ts", String(Date.now()));
+        } catch (_) {}
+        swReloading = true;
+        window.location.reload();
+      });
+      navigator.serviceWorker
+        .register("./sw.js", { updateViaCache: "none" })
+        .then((reg) => {
+          if (window._setSwReg) window._setSwReg(reg);
+        })
+        .catch(() => {});
+    }
   }
 
   const online = await checkBackendHealth();

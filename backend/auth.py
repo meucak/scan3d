@@ -90,10 +90,295 @@ def _save_unlocked(data: Dict[str, Any]) -> None:
     _cache["mtime"] = AUTH_PATH.stat().st_mtime
 
 
+APP_VERSION = "2.4.0"
+
+# --- Zero-dependency ISO/IEC 18004 QR Code Generator (Byte Mode, ECC Level L, Versions 1..10) ---
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x
+    _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+_QR_VERSION_L = [
+    None,
+    (1, 26, 7, 1, 19, 0, 0, ()),
+    (2, 44, 10, 1, 34, 0, 0, (6, 18)),
+    (3, 70, 15, 1, 55, 0, 0, (6, 22)),
+    (4, 100, 20, 1, 80, 0, 0, (6, 26)),
+    (5, 134, 26, 1, 108, 0, 0, (6, 30)),
+    (6, 172, 18, 2, 68, 0, 0, (6, 34)),
+    (7, 196, 20, 2, 78, 0, 0, (6, 22, 38)),
+    (8, 242, 24, 2, 97, 0, 0, (6, 24, 42)),
+    (9, 292, 30, 2, 116, 0, 0, (6, 26, 46)),
+    (10, 346, 18, 2, 68, 2, 69, (6, 28, 50)),
+]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_encode(data: bytes, ec_count: int) -> bytes:
+    poly = [1]
+    for i in range(ec_count):
+        nxt = [0] * (len(poly) + 1)
+        factor = _GF_EXP[i]
+        for j, c in enumerate(poly):
+            nxt[j] ^= c
+            nxt[j + 1] ^= _gf_mul(c, factor)
+        poly = nxt
+    res = list(data) + [0] * ec_count
+    for i in range(len(data)):
+        coef = res[i]
+        if coef:
+            for j, g in enumerate(poly):
+                res[i + j] ^= _gf_mul(g, coef)
+    return bytes(res[len(data) :])
+
+
+def _qr_format_bits(ec_bits: int, mask: int) -> int:
+    data = (ec_bits << 3) | mask
+    rem = data << 10
+    for i in range(14, 9, -1):
+        if (rem >> i) & 1:
+            rem ^= 0x537 << (i - 10)
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def _qr_version_bits(ver: int) -> int:
+    rem = ver << 12
+    for i in range(17, 11, -1):
+        if (rem >> i) & 1:
+            rem ^= 0x1F25 << (i - 12)
+    return (ver << 12) | rem
+
+
+def encode_qr_matrix(text: str) -> List[List[int]]:
+    """Encode UTF-8 string into an ISO/IEC 18004 QR boolean matrix (1=dark, 0=light)."""
+    payload = text.encode("utf-8")
+    spec = None
+    for v in range(1, len(_QR_VERSION_L)):
+        s = _QR_VERSION_L[v]
+        assert s is not None
+        data_cap = s[3] * s[4] + s[5] * s[6]
+        hdr = 2 if v <= 9 else 3
+        if len(payload) + hdr <= data_cap:
+            spec = s
+            break
+    if spec is None:
+        raise ValueError("QR payload too long")
+
+    ver, _, ec_per_blk, b1, d1, b2, d2, align = spec
+    data_cap = b1 * d1 + b2 * d2
+    size = ver * 4 + 17
+
+    bits: List[int] = []
+
+    def push(val: int, length: int) -> None:
+        for i in range(length - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4)  # Byte mode
+    push(len(payload), 8 if ver <= 9 else 16)
+    for b in payload:
+        push(b, 8)
+    total_data_bits = data_cap * 8
+    for _ in range(min(4, total_data_bits - len(bits))):
+        bits.append(0)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    pad_bytes = (0xEC, 0x11)
+    p_idx = 0
+    while len(bits) < total_data_bits:
+        push(pad_bytes[p_idx & 1], 8)
+        p_idx += 1
+
+    data_cw = bytearray(data_cap)
+    for i in range(data_cap):
+        v_byte = 0
+        for b in range(8):
+            v_byte = (v_byte << 1) | bits[i * 8 + b]
+        data_cw[i] = v_byte
+
+    data_blocks: List[bytes] = []
+    ec_blocks: List[bytes] = []
+    off = 0
+    for _ in range(b1):
+        blk = bytes(data_cw[off : off + d1])
+        off += d1
+        data_blocks.append(blk)
+        ec_blocks.append(_rs_encode(blk, ec_per_blk))
+    for _ in range(b2):
+        blk = bytes(data_cw[off : off + d2])
+        off += d2
+        data_blocks.append(blk)
+        ec_blocks.append(_rs_encode(blk, ec_per_blk))
+
+    final_cw: List[int] = []
+    for i in range(max(d1, d2)):
+        for blk in data_blocks:
+            if i < len(blk):
+                final_cw.append(blk[i])
+    for i in range(ec_per_blk):
+        for blk in ec_blocks:
+            final_cw.append(blk[i])
+
+    mat = [[0] * size for _ in range(size)]
+    is_fn = [[0] * size for _ in range(size)]
+
+    def set_mod(r: int, c: int, val: int, fn: bool = False) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = 1 if val else 0
+            if fn:
+                is_fn[r][c] = 1
+
+    def draw_finder(r0: int, c0: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    on = (
+                        (0 <= dr <= 6 and dc in (0, 6))
+                        or (0 <= dc <= 6 and dr in (0, 6))
+                        or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    )
+                    set_mod(r, c, 1 if on else 0, True)
+
+    draw_finder(0, 0)
+    draw_finder(0, size - 7)
+    draw_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        set_mod(6, i, 1 if (i & 1) == 0 else 0, True)
+        set_mod(i, 6, 1 if (i & 1) == 0 else 0, True)
+
+    for r in align:
+        for c in align:
+            if is_fn[r][c]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    d = max(abs(dr), abs(dc))
+                    set_mod(r + dr, c + dc, 1 if d != 1 else 0, True)
+
+    for i in range(9):
+        if i != 6:
+            is_fn[8][i] = 1
+            is_fn[i][8] = 1
+    for i in range(size - 8, size):
+        is_fn[8][i] = 1
+        is_fn[i][8] = 1
+    set_mod(size - 8, 8, 1, True)
+
+    if ver >= 7:
+        vb = _qr_version_bits(ver)
+        for i in range(18):
+            bit = (vb >> i) & 1
+            a = i // 3
+            b = size - 11 + (i % 3)
+            set_mod(a, b, bit, True)
+            set_mod(b, a, bit, True)
+
+    bit_idx = 0
+    total_bits = len(final_cw) * 8
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        upward = (((size - 1 - right) >> 1) & 1) == 0
+        for vert in range(size):
+            r = (size - 1 - vert) if upward else vert
+            for j in range(2):
+                c = right - j
+                if is_fn[r][c]:
+                    continue
+                bit = 0
+                if bit_idx < total_bits:
+                    bit = (final_cw[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1
+                bit_idx += 1
+                if ((r + c) & 1) == 0:
+                    bit ^= 1
+                mat[r][c] = bit
+        right -= 2
+
+    fmt = _qr_format_bits(0b01, 0)
+    for i in range(6):
+        set_mod(8, i, (fmt >> (14 - i)) & 1, True)
+    set_mod(8, 7, (fmt >> 8) & 1, True)
+    set_mod(8, 8, (fmt >> 7) & 1, True)
+    set_mod(7, 8, (fmt >> 6) & 1, True)
+    for i in range(9, 15):
+        set_mod(14 - i, 8, (fmt >> (14 - i)) & 1, True)
+    for i in range(8):
+        set_mod(8, size - 1 - i, (fmt >> i) & 1, True)
+    for i in range(7):
+        set_mod(size - 1 - i, 8, (fmt >> (14 - i)) & 1, True)
+
+    return mat
+
+
+def render_terminal_qr(text: str, ansi: bool = True, border: int = 2) -> str:
+    """Render scannable compact UTF-8 half-block QR code (2 QR rows per terminal line)."""
+    mat = encode_qr_matrix(text)
+    n = len(mat)
+    full = n + border * 2
+
+    def dark(r: int, c: int) -> bool:
+        mr = r - border
+        mc = c - border
+        if 0 <= mr < n and 0 <= mc < n:
+            return bool(mat[mr][mc])
+        return False
+
+    # With ANSI black-on-white (\x1b[30;47m), dark modules use foreground block glyphs.
+    # Without ANSI (plain dark terminal fallback), invert so white blocks form the quiet zone.
+    lines: List[str] = []
+    for r in range(0, full, 2):
+        row_chars: List[str] = []
+        for c in range(full):
+            top = dark(r, c)
+            bot = dark(r + 1, c) if (r + 1) < full else False
+            if ansi:
+                if top and bot:
+                    row_chars.append("█")
+                elif top:
+                    row_chars.append("▀")
+                elif bot:
+                    row_chars.append("▄")
+                else:
+                    row_chars.append(" ")
+            else:
+                if not top and not bot:
+                    row_chars.append("█")
+                elif not top:
+                    row_chars.append("▀")
+                elif not bot:
+                    row_chars.append("▄")
+                else:
+                    row_chars.append(" ")
+        line = "".join(row_chars)
+        if ansi:
+            lines.append(f"  \x1b[30;47m{line}\x1b[0m")
+        else:
+            lines.append(f"  {line}")
+    return "\n".join(lines)
+
+
 def create_access_key(label: str = "", reusable: bool = False) -> Dict[str, Any]:
-    """Generate a fresh Kasa pairing key (SC3D-XXXX-XXXX-XXXX) storing ONLY its SHA-256 hash."""
-    chars = "".join(secrets.choice(_KEY_ALPHABET) for _ in range(12))
-    plain = f"SC3D-{chars[0:4]}-{chars[4:8]}-{chars[8:12]}"
+    """Generate a strong 120-bit Kasa pairing key (SC3D-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX) storing ONLY its SHA-256 hash."""
+    chars = "".join(secrets.choice(_KEY_ALPHABET) for _ in range(24))
+    plain = (
+        f"SC3D-{chars[0:4]}-{chars[4:8]}-{chars[8:12]}"
+        f"-{chars[12:16]}-{chars[16:20]}-{chars[20:24]}"
+    )
     key_id = f"key_{secrets.token_hex(4)}"
     rec = {
         "id": key_id,
@@ -114,7 +399,7 @@ def create_access_key(label: str = "", reusable: bool = False) -> Dict[str, Any]
         "key": plain,
         "label": rec["label"],
         "reusable": rec["reusable"],
-        "pair_link": f"{PAGES_URL}?key={plain}",
+        "pair_link": f"{PAGES_URL}?key={plain}&v={APP_VERSION}",
         "created_at": rec["created_at"],
     }
 
@@ -311,6 +596,7 @@ def _cli() -> None:
     ck = sub.add_parser("create-key", help="Yeni erişim anahtarı oluştur")
     ck.add_argument("--label", "-l", default="", help="Cihaz etiketi (ör: Telefonum)")
     ck.add_argument("--reusable", action="store_true", help="Birden fazla cihazda kullanılabilir yap")
+    ck.add_argument("--no-qr", action="store_true", help="Terminal QR kodunu gizle")
     ck.add_argument("--json", action="store_true", dest="as_json")
 
     sub.add_parser("list-devices", help="Yetkili cihazları listele")
@@ -325,17 +611,23 @@ def _cli() -> None:
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
-            mode = "Çoklu Kullanım" if res["reusable"] else "Tek Kullanımlık (Cihaza Sabit Oturum Açar)"
-            print("============================================================")
-            print("  Scan3D Kasa Erişim Anahtarı Oluşturuldu")
-            print("============================================================")
-            print(f"  Anahtar  : {res['key']}")
-            print(f"  Etiket   : {res['label']} ({res['id']})")
-            print(f"  Tip      : {mode}")
+            mode = "Çoklu Kullanım" if res["reusable"] else "Tek Kullanımlık (Cihaza 1 Yıllık Sabit Oturum Açar)"
+            use_ansi = not bool(os.environ.get("NO_COLOR"))
+            print("==================================================================")
+            print("  Scan3D Kasa Erişim Anahtarı Oluşturuldu (120-bit)")
+            print("==================================================================")
+            print(f"  Anahtar   : {res['key']}")
+            print(f"  Etiket    : {res['label']} ({res['id']})")
+            print(f"  Tip       : {mode}")
             print(f"  Hızlı Link: {res['pair_link']}")
-            print("============================================================")
-            print("  Not: Cihaz bu anahtarı 1 kez girdiğinde kalıcı oturum")
-            print("  (cookie + cihaz anahtarı) alır; tünel değişse de düşmez.")
+            print("==================================================================")
+            if not args.no_qr:
+                print("  Telefon kameranızla QR kodu okutun (otomatik kalıcı giriş):")
+                print()
+                print(render_terminal_qr(res["pair_link"], ansi=use_ansi))
+                print()
+            print("  Veya yukarıdaki uzun anahtarı uygulamadaki Kasa Kilitli şeridine /")
+            print("  Telefon & Ayarlar menüsüne yapıştırın (1 kez girmeniz yeterli).")
     elif args.cmd == "list-devices":
         devs = list_devices()
         if not devs:

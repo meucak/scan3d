@@ -8,7 +8,7 @@
   <title>Scan3D v2 — AI 3D &amp; COLMAP+OpenMVS Tarayıcı</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=2.4.0" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">İçeriğe geç</a>
@@ -57,6 +57,22 @@
   </header>
 
   <main id="main-content" class="workspace">
+    <!-- Persistent Inline Auth Banner (always visible when Kasa is locked, even if modal is closed) -->
+    <section id="auth-banner" class="auth-banner" role="region" aria-label="Kasa Cihaz Yetkilendirme" hidden>
+      <div class="auth-banner-inner">
+        <div class="auth-banner-copy">
+          <strong data-i18n="authBannerTitle">Kasa Kilitli — Cihaz Yetkilendirme Gerekli</strong>
+          <span data-i18n="authBannerDesc">Kasa terminalinde "scan3d key" çalıştırıp QR kodu okutun veya uzun anahtarı aşağıya yapıştırın.</span>
+        </div>
+        <form id="form-banner-auth" class="auth-banner-form" autocomplete="off">
+          <label for="input-banner-auth-key" class="sr-only" data-i18n="authKeyLabel">Kasa Erişim Anahtarı</label>
+          <input id="input-banner-auth-key" type="text" class="mono" placeholder="SC3D-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
+          <button type="submit" id="btn-banner-auth-submit" class="btn primary sm" data-i18n="authSubmitShort">Yetkilendir</button>
+        </form>
+        <p id="banner-auth-error" class="auth-err" role="alert" hidden></p>
+      </div>
+    </section>
+
     <!-- VIEW 1: CAMERA & CAPTURE -->
     <section id="view-scan" class="view-pane active" aria-labelledby="scan-heading">
       <h2 id="scan-heading" class="sr-only">3D Tarama Yakalama Alanı</h2>
@@ -498,12 +514,16 @@
 
       <hr class="modal-sep" />
       <div class="field">
-        <label>Cihaz Oturumu (Kasa Yetkilendirme)</label>
+        <label for="input-pair-auth-key" data-i18n="authSessionLabel">Cihaz Oturumu (Kasa Yetkilendirme)</label>
         <div class="inline-form">
           <small id="auth-device-status" class="mono muted-txt" style="flex:1">Kontrol ediliyor...</small>
-          <button type="button" id="btn-open-auth" class="btn primary sm" hidden>Anahtar Gir</button>
-          <button type="button" id="btn-auth-logout" class="btn secondary sm" hidden>Oturumu Kapat</button>
+          <button type="button" id="btn-auth-logout" class="btn secondary sm" hidden data-i18n="authLogoutBtn">Oturumu Kapat</button>
         </div>
+        <form id="form-pair-auth" class="inline-form" autocomplete="off">
+          <input id="input-pair-auth-key" type="text" class="mono" placeholder="SC3D-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
+          <button type="submit" id="btn-pair-auth-submit" class="btn primary sm" data-i18n="authSubmitShort">Yetkilendir</button>
+        </form>
+        <p id="pair-auth-error" class="auth-err" role="alert" hidden></p>
       </div>
     </div>
   </div>
@@ -515,11 +535,11 @@
         <h2 id="auth-title" data-i18n="authTitle">Kasa Cihaz Yetkilendirme</h2>
         <button type="button" class="icon-btn modal-close" data-close="modal-auth" aria-label="Kapat">✕</button>
       </div>
-      <p class="modal-desc" data-i18n="authDesc">Bu Scan3D sunucusu anahtar korumalıdır. Kasa terminalinde <code class="mono">scan3d key</code> çalıştırıp aldığınız anahtarı 1 kez girin; cihazınıza kalıcı oturum (cookie) tanımlanır.</p>
+      <p class="modal-desc" data-i18n="authDesc">Bu Scan3D sunucusu anahtar korumalıdır. Kasa terminalinde "scan3d key" çalıştırıp QR kodu okutun veya uzun anahtarı 1 kez girin; cihazınıza 1 yıllık kalıcı oturum tanımlanır.</p>
       <form id="form-auth-login" class="panel-group" autocomplete="off">
         <div class="field">
           <label for="input-auth-key" data-i18n="authKeyLabel">Kasa Erişim Anahtarı</label>
-          <input id="input-auth-key" type="text" class="mono" placeholder="SC3D-XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
+          <input id="input-auth-key" type="text" class="mono" placeholder="SC3D-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
         </div>
         <div class="field">
           <label for="input-device-name" data-i18n="authDevLabel">Cihaz Adı (Opsiyonel)</label>
@@ -544,6 +564,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=2.4.0"></script>
 </body>
 </html>
