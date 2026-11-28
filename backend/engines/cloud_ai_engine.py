@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import shutil
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 import cv2
@@ -13,8 +16,55 @@ import numpy as np
 
 from .image_utils import DecodedFrame
 
+_STATUS_LOCK = threading.Lock()
+_STATUS_CACHE: Dict = {"ts": 0.0, "providers": []}
 
-def _make_client(repo: str, hf_token: Optional[str], timeout: float = 90.0):
+PROVIDER_CATALOG = [
+    {"id": "hunyuan21", "repo": "tencent/Hunyuan3D-2.1", "name": "Hunyuan3D-2.1", "multiview": True, "pbr_texture": True},
+    {"id": "hunyuan2mv", "repo": "tencent/Hunyuan3D-2mv", "name": "Hunyuan3D-2mv", "multiview": True, "pbr_texture": True},
+    {"id": "trellis2", "repo": "microsoft/TRELLIS.2", "name": "Microsoft TRELLIS.2", "multiview": False, "pbr_texture": True},
+    {"id": "triposg", "repo": "VAST-AI/TripoSG", "name": "VAST-AI TripoSG", "multiview": False, "pbr_texture": True},
+    {"id": "trellis", "repo": "trellis-community/TRELLIS", "name": "TRELLIS Multi-View", "multiview": True, "pbr_texture": True},
+    {"id": "hi3dgen", "repo": "Stable-X/Hi3DGen", "name": "Stable-X Hi3DGen", "multiview": False, "pbr_texture": False},
+]
+
+
+def get_cloud_providers_status(force: bool = False) -> List[Dict]:
+    """Query live HuggingFace Space availability with 5-minute in-memory caching (zero idle overhead)."""
+    now = time.monotonic()
+    with _STATUS_LOCK:
+        if not force and _STATUS_CACHE["providers"] and (now - _STATUS_CACHE["ts"]) < 300.0:
+            return list(_STATUS_CACHE["providers"])
+
+    out: List[Dict] = []
+    for item in PROVIDER_CATALOG:
+        rec = dict(item)
+        rec["online"] = False
+        rec["stage"] = "UNKNOWN"
+        rec["hardware"] = "zero-a10g"
+        try:
+            req = urllib.request.Request(
+                f"https://huggingface.co/api/spaces/{item['repo']}",
+                headers={"User-Agent": "Scan3D/2.5"},
+            )
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                rt = data.get("runtime") or {}
+                stage = str(rt.get("stage") or "UNKNOWN")
+                rec["stage"] = stage
+                rec["online"] = stage == "RUNNING"
+                rec["hardware"] = str((rt.get("hardware") or {}).get("current") or "zero-a10g")
+        except Exception:
+            rec["stage"] = "UNREACHABLE"
+        out.append(rec)
+
+    with _STATUS_LOCK:
+        _STATUS_CACHE["ts"] = now
+        _STATUS_CACHE["providers"] = out
+    return list(out)
+
+
+def _make_client(repo: str, hf_token: Optional[str], timeout: float = 240.0):
     """Instantiate gradio_client.Client safely across gradio_client v1.x (hf_token) and v2.x (token)."""
     from gradio_client import Client
 
@@ -117,6 +167,7 @@ def _run_hunyuan_2mv(img_paths: List[str], hf_token: Optional[str], quality: str
     }
     n_views = min(len(img_paths), 4)
     report(48, f"Hunyuan3D-2mv 360° PBR 3D üretiliyor ({n_views} açı)...")
+    tex_err = None
     try:
         res = client.predict(**kwargs, api_name="/generation_all")
         mesh_path = _extract_filepath(res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else None) or _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
@@ -124,12 +175,17 @@ def _run_hunyuan_2mv(img_paths: List[str], hf_token: Optional[str], quality: str
     except Exception as exc:
         if _is_zerogpu_quota_error(str(exc)):
             raise
+        tex_err = str(exc).replace("\n", " ")[:140]
+        report(56, "Hunyuan3D-2mv PBR adımı yanıt vermedi — şekil + yerel renk projeksiyonuna geçiliyor...")
         res = client.predict(**kwargs, api_name="/shape_generation")
         mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
         textured = False
     if not mesh_path:
         raise RuntimeError("Hunyuan3D-2mv mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "tencent/Hunyuan3D-2mv", "multiview": n_views > 1, "views": n_views, "textured": textured}
+    meta = {"provider": "tencent/Hunyuan3D-2mv", "multiview": n_views > 1, "views": n_views, "textured": textured}
+    if tex_err:
+        meta["texture_fallback_reason"] = tex_err
+    return mesh_path, meta
 
 
 def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
@@ -156,17 +212,25 @@ def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str,
         "randomize_seed": False,
     }
     report(48, f"Hunyuan3D-2.1 PBR dokulu 3D model sentezleniyor ({n_views} açı)...")
+    textured = True
+    tex_err = None
     try:
         res = client.predict(**kwargs, api_name="/generation_all")
-        mesh_path = _extract_filepath(res[1] if len(res) > 1 else None) or _extract_filepath(res[0])
+        mesh_path = _extract_filepath(res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else None) or _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
     except Exception as exc:
         if _is_zerogpu_quota_error(str(exc)):
             raise
+        tex_err = str(exc).replace("\n", " ")[:140]
+        textured = False
+        report(56, "Hunyuan3D-2.1 PBR adımı atlandı — şekil + yerel renk projeksiyonuna geçiliyor...")
         res = client.predict(**kwargs, api_name="/shape_generation")
-        mesh_path = _extract_filepath(res[0])
+        mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
     if not mesh_path:
         raise RuntimeError("Hunyuan3D-2.1 mesh dosyası döndürmedi.")
-    return mesh_path, {"provider": "tencent/Hunyuan3D-2.1", "multiview": n_views > 1, "views": n_views}
+    meta = {"provider": "tencent/Hunyuan3D-2.1", "multiview": n_views > 1, "views": n_views, "textured": textured}
+    if tex_err:
+        meta["texture_fallback_reason"] = tex_err
+    return mesh_path, meta
 
 
 def _run_hunyuan_2(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
@@ -266,6 +330,53 @@ def _run_trellis_comm(img_paths: List[str], hf_token: Optional[str], quality: st
     return mesh_path, {"provider": "trellis-community/TRELLIS", "multiview": n_views > 1, "views": n_views}
 
 
+def _run_triposg(img_paths: List[str], hf_token: Optional[str], quality: str, report: Callable[[int, str], None]) -> Tuple[str, Dict]:
+    from gradio_client import handle_file
+
+    report(20, "VAST-AI TripoSG (Keskin 3D + PBR Doku) bağlanıyor...")
+    client = _make_client("VAST-AI/TripoSG", hf_token)
+    try:
+        client.predict(api_name="/start_session")
+    except Exception:
+        pass
+    report(32, "TripoSG nesne ayrıştırma...")
+    seg = client.predict(image=handle_file(img_paths[0]), api_name="/run_segmentation")
+    seg_path = _extract_filepath(seg) or img_paths[0]
+    steps = 28 if quality == "fast" else (40 if quality == "balanced" else 50)
+    report(52, f"TripoSG yüksek hassasiyetli 3D geometri üretiliyor ({steps} adım)...")
+    shape_res = client.predict(
+        image=handle_file(seg_path),
+        seed=0,
+        num_inference_steps=steps,
+        guidance_scale=7.0,
+        simplify=True,
+        target_face_num=100000,
+        api_name="/image_to_3d",
+    )
+    shape_path = _extract_filepath(shape_res)
+    if not shape_path:
+        raise RuntimeError("TripoSG mesh dosyası döndürmedi.")
+
+    textured = False
+    mesh_path = shape_path
+    try:
+        report(74, "TripoSG PBR doku giydiriliyor...")
+        tex_res = client.predict(
+            image=handle_file(seg_path),
+            mesh_path=handle_file(shape_path),
+            seed=0,
+            api_name="/run_texture",
+        )
+        t_path = _extract_filepath(tex_res)
+        if t_path:
+            mesh_path = t_path
+            textured = True
+    except Exception as exc:
+        if _is_zerogpu_quota_error(str(exc)):
+            raise
+    return mesh_path, {"provider": "VAST-AI/TripoSG", "multiview": False, "views": 1, "textured": textured}
+
+
 PROVIDERS = {
     "hi3dgen": _run_hi3dgen,
     "hunyuan2mv": _run_hunyuan_2mv,
@@ -273,7 +384,22 @@ PROVIDERS = {
     "hunyuan2": _run_hunyuan_2,
     "trellis2": _run_trellis2,
     "trellis": _run_trellis_comm,
+    "triposg": _run_triposg,
 }
+
+
+def resolve_provider_order(provider: str, n_frames: int, has_token: bool) -> List[str]:
+    """Always prioritize PBR-textured SOTA models ahead of shape-only Hi3DGen."""
+    mv_default = ["hunyuan21", "hunyuan2mv", "trellis", "triposg", "hi3dgen"]
+    sv_default = ["trellis2", "hunyuan21", "triposg", "trellis", "hunyuan2mv", "hi3dgen"]
+    backups = mv_default if n_frames > 1 else sv_default
+    if provider in PROVIDERS:
+        order = [provider]
+        for p_alt in backups:
+            if p_alt not in order:
+                order.append(p_alt)
+        return order
+    return list(backups)
 
 
 def run_cloud_ai_3d(
@@ -282,6 +408,7 @@ def run_cloud_ai_3d(
     quality: str = "balanced",
     hf_token: Optional[str] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    precleaned_rgbs: Optional[List[np.ndarray]] = None,
 ) -> Tuple[bytes, str, Dict]:
     """
     Run SOTA GPU Image-to-3D / Multi-View-to-3D with automatic multi-space failover.
@@ -295,22 +422,18 @@ def run_cloud_ai_3d(
     tmp_dir = Path(tempfile.mkdtemp(prefix="scan3d_cloud_"))
     try:
         img_paths: List[str] = []
-        for idx, fr in enumerate(frames[:6]):
-            p = tmp_dir / f"view_{idx}.png"
-            cv2.imwrite(str(p), fr.bgr)
-            img_paths.append(str(p))
-
-        if provider in PROVIDERS:
-            order = [provider]
-            backups = ("hunyuan2mv", "hunyuan21", "trellis", "hi3dgen") if len(frames) > 1 else ("trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "trellis")
-            for p_alt in backups:
-                if p_alt not in order:
-                    order.append(p_alt)
+        if precleaned_rgbs:
+            for idx, rgb in enumerate(precleaned_rgbs[:6]):
+                p = tmp_dir / f"view_{idx}.png"
+                cv2.imwrite(str(p), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                img_paths.append(str(p))
         else:
-            if len(frames) > 1:
-                order = ["hunyuan2mv", "hunyuan21", "trellis", "hi3dgen"]
-            else:
-                order = ["trellis2", "hunyuan21", "hi3dgen", "hunyuan2mv", "trellis"] if token else ["hi3dgen", "hunyuan2mv", "hunyuan21", "trellis"]
+            for idx, fr in enumerate(frames[:6]):
+                p = tmp_dir / f"view_{idx}.png"
+                cv2.imwrite(str(p), fr.bgr)
+                img_paths.append(str(p))
+
+        order = resolve_provider_order(provider, n_frames=len(img_paths), has_token=bool(token))
 
         errors: List[str] = []
         for prov_key in order:

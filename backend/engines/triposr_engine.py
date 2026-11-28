@@ -125,6 +125,8 @@ class LocalTripoSREngine:
         target_size_mm: float = 100.0,
         smooth_iters: int = 3,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        exclude_mask: Optional[np.ndarray] = None,
+        suppress_glare: bool = True,
     ) -> MeshData:
         if not frames:
             raise ValueError("En az 1 fotoğraf gereklidir.")
@@ -134,16 +136,19 @@ class LocalTripoSREngine:
                 progress_cb(pct, msg)
 
         t0 = time.perf_counter()
-        best_frame = max(frames, key=lambda f: f.sharpness)
+        best_idx = max(range(len(frames)), key=lambda i: frames[i].sharpness)
+        best_frame = frames[best_idx]
 
-        report(12, "Yerel AI arka plan ayırıcı (U2Net/Silueta) nesneyi izole ediyor...")
-        seg_q = "balanced" if quality == "high" else "fast"
+        report(12, "Yerel BRIA RMBG-1.4 (1024px) arka plan ve parlak zemin yansımasını temizliyor...")
+        seg_q = "fast" if quality == "fast" else "hq"
         pil_img, _ = prepare_isolated_object_image(
             best_frame.rgb,
             foreground_ratio=0.85,
             bg_color=(127, 127, 127),
             out_size=512,
             seg_quality=seg_q,
+            exclude_mask=exclude_mask if best_idx == 0 else None,
+            suppress_glare=suppress_glare,
         )
 
         mc_res = {"fast": 128, "balanced": 168, "high": 224}.get(quality, 168)

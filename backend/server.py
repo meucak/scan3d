@@ -32,7 +32,7 @@ from .auth import (
     revoke_device_by_token,
     verify_device_token,
 )
-from .engines.cloud_ai_engine import run_cloud_ai_3d
+from .engines.cloud_ai_engine import get_cloud_providers_status, run_cloud_ai_3d
 from .engines.colmap_openmvs_engine import (
     colmap_openmvs_available,
     extract_keyframes_from_video,
@@ -51,14 +51,30 @@ from .engines.image_utils import DecodedFrame, decode_image_bytes
 from .engines.mesh_ops import (
     MeshData,
     analyze_mesh,
+    auto_level_mesh,
     decimate_vertex_clustering,
+    lay_flat_on_normal,
     load_external_mesh,
+    mesh_colors_are_flat,
+    project_colors_from_frames,
     qem_simplify_mesh,
+    repair_non_manifold_and_watertight,
     rescale_mesh,
+    rotate_mesh_euler,
     taubin_smooth,
     trim_base_plane,
 )
-from .engines.rembg_engine import RembgSegmenter
+from .engines.rembg_engine import (
+    RembgSegmenter,
+    prepare_isolated_object_image,
+    segment_foreground_mask,
+)
+from .engines.scale_reference import (
+    build_reference_exclusion_mask,
+    detect_scale_reference,
+    erase_reference_from_rgb,
+    estimate_object_size_mm,
+)
 from .engines.triposr_engine import LocalTripoSREngine
 from .engines.turntable_engine import (
     detect_mat_pose,
@@ -66,7 +82,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -627,6 +643,49 @@ def api_mat_svg(download: int = 0) -> Response:
     return Response(content=svg.encode("utf-8"), media_type="image/svg+xml", headers=headers)
 
 
+@app.get("/api/cloud/status")
+def api_cloud_status(refresh: int = 0) -> Dict[str, Any]:
+    providers = get_cloud_providers_status(force=bool(refresh))
+    online_cnt = sum(1 for p in providers if p.get("online"))
+    return {
+        "providers": providers,
+        "online_count": online_cnt,
+        "total_count": len(providers),
+        "has_hf_token": bool(_get_hf_token()),
+    }
+
+
+@app.post("/api/scale/detect")
+async def api_scale_detect(
+    file: UploadFile = File(...),
+    ref_type: str = Form(default="auto"),
+) -> Dict[str, Any]:
+    raw = await file.read()
+    if len(raw) > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="Dosya çok büyük.")
+    try:
+        frame = decode_image_bytes(raw, max_side=1280)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    det = detect_scale_reference(frame.rgb, ref_type=ref_type)
+    if det is None or not det.detected:
+        return {
+            "detected": False,
+            "ref_type": ref_type,
+            "message": "1 TL madeni para veya kredi kartı bulunamadı — nesnenin hemen yanına düz koyun.",
+        }
+
+    est_mm: Optional[float] = None
+    try:
+        fg_mask, _ = segment_foreground_mask(frame.rgb, quality="fast", threshold=0.38, suppress_glare=True)
+        est_mm, _ = estimate_object_size_mm(fg_mask, det)
+    except Exception:
+        est_mm = None
+
+    return det.to_dict(est_object_mm=est_mm)
+
+
 @app.post("/api/pose/check")
 async def api_pose_check(file: UploadFile = File(...)) -> Dict[str, Any]:
     raw = await file.read()
@@ -688,6 +747,70 @@ def _run_reconstruction_job(
         bg_decoded = decode_image_bytes(raw_bg, max_side=1024) if raw_bg else None
         orig_glb_bytes: Optional[bytes] = None
 
+        # Industrial Scale Reference Detection (1 TL 26.15 mm / ISO Credit Card 85.60 x 53.98 mm)
+        scale_ref_mode = str(params.get("scale_ref") or "none").strip().lower()
+        auto_level_on = bool(params.get("auto_level", True))
+        clean_bg_on = bool(params.get("clean_bg", True))
+        scale_meta: Optional[Dict[str, Any]] = None
+        ref_excl_masks: List[Optional[np.ndarray]] = [None] * len(decoded)
+        effective_target_mm = float(params["target_size_mm"])
+
+        if scale_ref_mode != "none" and decoded and mode in ("ai3d", "photogrammetry", "orbit", "relief", "instant"):
+            update(9, "1 TL / Kredi Kartı metrik ölçek referansı aranıyor...")
+            est_samples: List[float] = []
+            best_det = None
+            for idx, fr in enumerate(decoded[:6]):
+                det = detect_scale_reference(fr.rgb, ref_type=scale_ref_mode)
+                if det is not None and det.detected:
+                    excl = build_reference_exclusion_mask(fr.rgb.shape[:2], det, margin_px=8)
+                    ref_excl_masks[idx] = excl
+                    try:
+                        fg_m, _ = segment_foreground_mask(fr.rgb, quality="hq" if clean_bg_on else "fast", threshold=0.38, suppress_glare=clean_bg_on)
+                        est_mm, _ = estimate_object_size_mm(fg_m, det)
+                        if est_mm is not None and 12.0 <= est_mm <= 1000.0:
+                            est_samples.append(est_mm)
+                    except Exception:
+                        pass
+                    if best_det is None or det.confidence > best_det.confidence:
+                        best_det = det
+            if best_det is not None:
+                if est_samples:
+                    effective_target_mm = float(np.median(est_samples))
+                scale_meta = best_det.to_dict(est_object_mm=effective_target_mm if est_samples else None)
+
+        # Prepare glossy-desk-cleaned isolated views for AI 3D & local color projection
+        isolated_views: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+        precleaned_cloud_rgbs: Optional[List[np.ndarray]] = None
+        if mode == "ai3d" and decoded:
+            seg_q = "hq" if clean_bg_on else "fast"
+            need_preclean = clean_bg_on or any(m is not None for m in ref_excl_masks)
+            if need_preclean:
+                update(13, "BRIA RMBG-1.4 (1024px) parlak zemin, yansıma ve ölçek referansını ayırıyor...")
+                precleaned_cloud_rgbs = []
+                for idx, fr in enumerate(decoded[:6]):
+                    work_rgb = fr.rgb
+                    excl_m = ref_excl_masks[idx] if idx < len(ref_excl_masks) else None
+                    if excl_m is not None:
+                        # Erase 1 TL / credit card before segmentation so AI 3D never welds it to the object
+                        det_i = detect_scale_reference(work_rgb, ref_type=scale_ref_mode)
+                        if det_i is not None and det_i.detected:
+                            work_rgb = erase_reference_from_rgb(work_rgb, det_i)
+                    try:
+                        pil_iso, alpha_iso = prepare_isolated_object_image(
+                            work_rgb,
+                            foreground_ratio=0.86,
+                            bg_color=(245, 245, 245),
+                            out_size=1024,
+                            seg_quality=seg_q,
+                            exclude_mask=excl_m,
+                            suppress_glare=clean_bg_on,
+                        )
+                        precleaned_cloud_rgbs.append(np.asarray(pil_iso, dtype=np.uint8))
+                        isolated_views.append((work_rgb, alpha_iso))
+                    except Exception:
+                        precleaned_cloud_rgbs.append(work_rgb)
+                        isolated_views.append((work_rgb, None))
+
         if mode == "ai3d":
             ai_provider = params.get("ai_provider", "auto")
             hf_tok = _get_hf_token(params.get("hf_token"))
@@ -696,9 +819,11 @@ def _run_reconstruction_job(
                 mesh = LocalTripoSREngine.get_instance().reconstruct(
                     decoded,
                     quality=params["quality"],
-                    target_size_mm=params["target_size_mm"],
+                    target_size_mm=effective_target_mm,
                     smooth_iters=params["smooth_iters"],
                     progress_cb=update,
+                    exclude_mask=ref_excl_masks[0] if ref_excl_masks else None,
+                    suppress_glare=clean_bg_on,
                 )
             else:
                 try:
@@ -708,6 +833,7 @@ def _run_reconstruction_job(
                         quality=params["quality"],
                         hf_token=hf_tok,
                         progress_cb=update,
+                        precleaned_rgbs=precleaned_cloud_rgbs,
                     )
                     update(84, f"{p_meta['provider']} 3D ağı işleniyor, doku ve su geçirmezlik onarılıyor...")
                     tmp_f = Path(tempfile.mkdtemp(prefix="scan3d_imp_"))
@@ -717,7 +843,7 @@ def _run_reconstruction_job(
                         max_f = {"fast": 65000, "balanced": 95000, "high": 140000}.get(params["quality"], 95000)
                         mesh, orig_glb_bytes = load_external_mesh(
                             str(mpath),
-                            target_max_mm=params["target_size_mm"],
+                            target_max_mm=effective_target_mm,
                             max_faces=max_f,
                             y_up_to_z_up=True,
                             keep_main_component=True,
@@ -734,9 +860,11 @@ def _run_reconstruction_job(
                         mesh = LocalTripoSREngine.get_instance().reconstruct(
                             decoded,
                             quality=params["quality"],
-                            target_size_mm=params["target_size_mm"],
+                            target_size_mm=effective_target_mm,
                             smooth_iters=params["smooth_iters"],
                             progress_cb=update,
+                            exclude_mask=ref_excl_masks[0] if ref_excl_masks else None,
+                            suppress_glare=clean_bg_on,
                         )
                         mesh.metadata["frames_submitted"] = len(decoded)
                         mesh.metadata["cloud_fallback_reason"] = reason_short
@@ -748,7 +876,7 @@ def _run_reconstruction_job(
                 mesh, orig_glb_bytes = reconstruct_colmap_openmvs(
                     decoded,
                     quality=params["quality"],
-                    target_size_mm=params["target_size_mm"],
+                    target_size_mm=effective_target_mm,
                     mask_background=bool(params.get("mask_bg", False)),
                     progress_cb=update,
                 )
@@ -768,7 +896,7 @@ def _run_reconstruction_job(
             mesh = reconstruct_instant_depth(
                 decoded,
                 quality=params["quality"],
-                target_size_mm=params["target_size_mm"],
+                target_size_mm=effective_target_mm,
                 depth_scale_mm=params["depth_scale_mm"],
                 base_thickness_mm=params["base_thickness_mm"],
                 mask_mode=params["mask_mode"],
@@ -779,6 +907,32 @@ def _run_reconstruction_job(
             )
         else:
             raise ValueError(f"Bilinmeyen tarama modu: {mode}")
+
+        # Industrial Post-Processing: Auto-level tilt, recover color on shape-only meshes & fix non-manifold edges!
+        if auto_level_on and mode in ("ai3d", "photogrammetry", "orbit"):
+            update(92, "Endüstriyel eksen & taban doğrultma (Auto-Level) uygulanıyor...")
+            mesh, lvl_info = auto_level_mesh(mesh)
+            if lvl_info.get("applied"):
+                mesh.metadata["auto_level"] = lvl_info
+                orig_glb_bytes = None  # Re-exported GLB will reflect leveled Z-up geometry
+
+        if mode == "ai3d" and decoded and mesh_colors_are_flat(mesh):
+            update(95, "Fotoğraflardan çoklu açı renk projeksiyonu uygulanıyor...")
+            mesh = project_colors_from_frames(mesh, decoded, isolated_views=isolated_views or None)
+            mesh.metadata["color_projected"] = True
+            orig_glb_bytes = None  # Exported GLB must include the newly projected RGB colors!
+
+        if mode in ("ai3d", "photogrammetry", "orbit"):
+            st_pre = analyze_mesh(mesh)
+            if not st_pre["watertight"] or st_pre["non_manifold_edges"] > 0:
+                update(97, "Non-manifold kenarlar ve açık yüzeyler onarılıyor (su geçirmez)...")
+                mesh = repair_non_manifold_and_watertight(mesh, allow_voxel_fallback=False)
+                orig_glb_bytes = None
+
+        if scale_meta is not None:
+            mesh.metadata["scale_reference"] = scale_meta
+            if scale_meta.get("est_object_mm"):
+                mesh = rescale_mesh(mesh, target_max_mm=float(scale_meta["est_object_mm"]))
 
         if len(mesh.faces) > 150000:
             mesh = qem_simplify_mesh(mesh, target_faces=120000)
@@ -828,6 +982,9 @@ async def api_create_scan(
     bg_cutoff: float = Form(default=0.25),
     solid_mode: str = Form(default="flat_back"),
     smooth_iters: int = Form(default=3),
+    scale_ref: str = Form(default="auto"),
+    auto_level: int = Form(default=1),
+    clean_bg: int = Form(default=1),
     angles_json: str = Form(default="[]"),
 ) -> JSONResponse:
     if mode not in ("ai3d", "photogrammetry", "orbit", "turntable", "relief", "instant"):
@@ -888,6 +1045,9 @@ async def api_create_scan(
         "bg_cutoff": float(np.clip(bg_cutoff, 0.0, 0.92)),
         "solid_mode": solid_mode if solid_mode in ("flat_back", "symmetric_3d") else "flat_back",
         "smooth_iters": int(np.clip(smooth_iters, 0, 12)),
+        "scale_ref": scale_ref if scale_ref in ("none", "auto", "coin_1tl", "credit_card") else "none",
+        "auto_level": bool(auto_level),
+        "clean_bg": bool(clean_bg),
     }
 
     with _jobs_lock:
@@ -966,13 +1126,17 @@ def api_scan_thumb(scan_id: str) -> Response:
 
 
 class MeshEditRequest(BaseModel):
-    action: str = Field(..., pattern="^(rescale|trim_base|smooth|decimate|rename)$")
+    action: str = Field(..., pattern="^(rescale|trim_base|smooth|decimate|rename|auto_level|lay_flat|rotate|repair_watertight)$")
     scale_factor: Optional[float] = None
     target_max_mm: Optional[float] = None
     cut_height_mm: Optional[float] = None
     iterations: Optional[int] = None
     max_faces: Optional[int] = None
     name: Optional[str] = None
+    normal: Optional[List[float]] = None
+    rx_deg: Optional[float] = None
+    ry_deg: Optional[float] = None
+    rz_deg: Optional[float] = None
 
 
 @app.post("/api/scans/{scan_id}/edit")
@@ -1001,6 +1165,22 @@ def api_edit_scan(scan_id: str, body: MeshEditRequest) -> Dict[str, Any]:
     elif body.action == "decimate":
         mf = int(np.clip(body.max_faces or 40000, 1000, 150000))
         mesh = qem_simplify_mesh(mesh, target_faces=mf)
+    elif body.action == "auto_level":
+        mesh, lvl_info = auto_level_mesh(mesh, max_correction_deg=45.0, force=True)
+        meta.setdefault("engine_meta", {})["auto_level"] = lvl_info
+    elif body.action == "lay_flat":
+        if not body.normal or len(body.normal) != 3:
+            raise HTTPException(status_code=400, detail="Yüzey normali [nx, ny, nz] gereklidir.")
+        mesh = lay_flat_on_normal(mesh, body.normal)
+    elif body.action == "rotate":
+        mesh = rotate_mesh_euler(
+            mesh,
+            rx_deg=float(body.rx_deg or 0.0),
+            ry_deg=float(body.ry_deg or 0.0),
+            rz_deg=float(body.rz_deg or 0.0),
+        )
+    elif body.action == "repair_watertight":
+        mesh = repair_non_manifold_and_watertight(mesh, allow_voxel_fallback=True)
 
     # Invalidate original.glb if geometry changed so GLB export reflects edited geometry
     orig_glb = scan_dir / "original.glb"

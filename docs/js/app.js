@@ -4,14 +4,14 @@
  * Real C++ COLMAP 4.3 + OpenMVS 2.4 Photogrammetry (Photos or 360° Phone Video),
  * AI-Segmented Metric ArUco Turntable, and 2.5D Depth Relief.
  */
-import { createTranslator } from "./i18n.js?v=2.4.0";
-import { renderQrSvg } from "./qr.js?v=2.4.0";
-import { ScanViewport } from "./engine3d.js?v=2.4.0";
-import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.4.0";
+import { createTranslator } from "./i18n.js?v=2.5.0";
+import { renderQrSvg } from "./qr.js?v=2.5.0";
+import { ScanViewport } from "./engine3d.js?v=2.5.0";
+import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.5.0";
 
 const $ = (id) => document.getElementById(id);
 
-const CLIENT_VERSION = "2.4.0";
+const CLIENT_VERSION = "2.5.0";
 const BEACON_GIST_ID = "95654b9479d12eba4218c62504ab0cdf";
 const BEACON_API_URL = `https://api.github.com/gists/${BEACON_GIST_ID}`;
 const BEACON_RAW_URL = `https://gist.githubusercontent.com/meucak/${BEACON_GIST_ID}/raw/scan3d-beacon.json`;
@@ -141,7 +141,7 @@ async function authFetch(url, opts = {}, timeoutMs = 0) {
 }
 const i18n = createTranslator(state.lang);
 
-const worker = new Worker("./js/mesh_worker.js?v=2.4.0");
+const worker = new Worker("./js/mesh_worker.js?v=2.5.0");
 let _rpcSeq = 1;
 const _rpcMap = new Map();
 worker.onmessage = (ev) => {
@@ -186,11 +186,23 @@ const viewport = new ScanViewport($("gl-canvas"), $("overlay-canvas"), {
       applyBtn.disabled = false;
     }
   },
+  onFacePick(normal) {
+    const btn = $("btn-lay-flat");
+    if (btn) btn.setAttribute("aria-pressed", "false");
+    viewport.setLayFlatMode(false);
+    handleServerEdit({ action: "lay_flat", normal });
+  },
 });
 
 const camera = new CameraCaptureEngine($("camera-video"), {
   onTelemetry(info) {
     $("val-sharpness").textContent = `${info.sharpness}%`;
+    const tiltChip = $("hud-tilt");
+    const tiltVal = $("val-tilt");
+    if (tiltChip && tiltVal && info.tiltDeg !== null && info.tiltDeg !== undefined) {
+      tiltChip.hidden = false;
+      tiltVal.textContent = `${info.tiltDeg}° ${info.tiltDeg <= 14 ? "✓" : "⚠"}`;
+    }
     updateCoverageRing(info.sector, camera.capturedSectors);
   },
   async onAutoCapture() {
@@ -276,6 +288,8 @@ function updateModeUI() {
   $("turntable-only-fields").hidden = state.mode !== "turntable";
   $("relief-only-fields").hidden = state.mode !== "relief";
   $("field-target-size").hidden = state.mode === "turntable";
+  const scaleRefField = $("field-scale-ref");
+  if (scaleRefField) scaleRefField.hidden = state.mode === "turntable";
   $("hud-mat-status").hidden = state.mode !== "turntable";
   $("btn-video-pick").hidden = state.mode !== "photogrammetry";
   $("strip-video-btn").hidden = state.mode !== "photogrammetry";
@@ -508,6 +522,9 @@ async function runServerReconstruction() {
     fd.append("mask_mode", $("opt-mask").value);
     fd.append("mask_bg", $("opt-mask-bg").checked ? "1" : "0");
     fd.append("smooth_iters", $("opt-smooth").value);
+    fd.append("scale_ref", $("opt-scale-ref") ? $("opt-scale-ref").value : "none");
+    fd.append("auto_level", $("opt-auto-level") && $("opt-auto-level").checked ? "1" : "0");
+    fd.append("clean_bg", $("opt-clean-bg") && $("opt-clean-bg").checked ? "1" : "0");
     fd.append("angles_json", JSON.stringify(state.frames.map((f) => f.angleDeg ?? null)));
 
     const res = await authFetch(apiUrl("/api/scans"), { method: "POST", body: fd });
@@ -614,6 +631,17 @@ function updateStudioMetaUI(name, stats, engMeta) {
 
   const diagEl = $("studio-diag-banner");
   if (diagEl) {
+    const notes = [];
+    if (engMeta && engMeta.scale_reference && engMeta.scale_reference.detected) {
+      const sr = engMeta.scale_reference;
+      notes.push(`📏 ${sr.label}${sr.est_object_mm ? ` → ${sr.est_object_mm} mm` : ""}`);
+    }
+    if (engMeta && engMeta.auto_level && engMeta.auto_level.applied) {
+      notes.push(`📐 Otomatik doğrultuldu (${engMeta.auto_level.correction_deg}°)`);
+    }
+    if (engMeta && engMeta.color_projected) {
+      notes.push("🎨 Fotoğraflardan çoklu açı renk projeksiyonu uygulandı");
+    }
     if (engMeta && engMeta.quality_warning) {
       diagEl.className = "diag-banner warn";
       diagEl.textContent = engMeta.quality_warning;
@@ -622,7 +650,11 @@ function updateStudioMetaUI(name, stats, engMeta) {
       const sub = engMeta.frames_submitted || 1;
       const prefix = sub > 1 ? `Yerel TripoSR yedeği (${sub} fotoğraftan en net 1'i kullanıldı): ` : "Yerel TripoSR yedeği kullanıldı: ";
       diagEl.className = "diag-banner info";
-      diagEl.textContent = prefix + engMeta.cloud_fallback_reason;
+      diagEl.textContent = prefix + engMeta.cloud_fallback_reason + (notes.length ? ` • ${notes.join(" • ")}` : "");
+      diagEl.hidden = false;
+    } else if (notes.length > 0) {
+      diagEl.className = "diag-banner info";
+      diagEl.textContent = notes.join(" • ");
       diagEl.hidden = false;
     } else {
       diagEl.hidden = true;
@@ -873,6 +905,68 @@ function updateAuthBanner() {
   }
 }
 
+let _cloudStatusFetched = false;
+async function refreshCloudPoolStatus() {
+  const el = $("cloud-pool-status");
+  if (!el || !state.backendOnline || (state.authRequired && !state.authenticated)) return;
+  if (_cloudStatusFetched) return;
+  _cloudStatusFetched = true;
+  try {
+    const res = await authFetch(apiUrl("/api/cloud/status"), { cache: "no-store" }, 8000);
+    if (!res.ok) { _cloudStatusFetched = false; return; }
+    const data = await res.json();
+    const online = (data.providers || []).filter((p) => p.online);
+    const names = online.slice(0, 4).map((p) => p.name).join(", ");
+    el.textContent = online.length
+      ? `✓ ${online.length}/${data.total_count} HF Bulut GPU Hazır (${names})`
+      : "Bulut GPU şu an meşgul — Yerel TripoSR hazır";
+  } catch (_) {
+    _cloudStatusFetched = false;
+  }
+}
+
+async function handleCheckScaleRef() {
+  const statusEl = $("scale-ref-status");
+  const refSel = $("opt-scale-ref");
+  if (!state.frames.length) {
+    showToast("Önce nesne + 1 TL / kredi kartı içeren bir fotoğraf ekleyin.");
+    return;
+  }
+  if (!state.backendOnline || (state.authRequired && !state.authenticated)) {
+    showToast(i18n.t("needAuth"));
+    return;
+  }
+  const refType = refSel ? refSel.value : "auto";
+  if (refType === "none") {
+    if (statusEl) statusEl.textContent = "Manuel boyut (mm) modu seçili.";
+    return;
+  }
+  if (statusEl) statusEl.textContent = "1 TL / Kredi Kartı aranıyor...";
+  try {
+    const fd = new FormData();
+    fd.append("file", state.frames[0].blob, "scale_check.jpg");
+    fd.append("ref_type", refType);
+    const res = await authFetch(apiUrl("/api/scale/detect"), { method: "POST", body: fd }, 15000);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data.detected) {
+      if (statusEl) statusEl.textContent = data.message || "Referans bulunamadı — nesnenin hemen yanına düz koyun.";
+      showToast("1 TL veya kredi kartı algılanamadı");
+      return;
+    }
+    const mmTxt = data.est_object_mm ? ` • Nesne ~${data.est_object_mm} mm` : "";
+    if (statusEl) statusEl.textContent = `✓ ${data.label} (Eğim ${data.tilt_deg}°${mmTxt})`;
+    if (data.est_object_mm && data.est_object_mm >= 25 && data.est_object_mm <= 280) {
+      const rounded = Math.round(data.est_object_mm / 5) * 5;
+      $("opt-size").value = String(rounded);
+      $("out-size").textContent = `${data.est_object_mm} mm`;
+    }
+    showToast(`✓ ${data.label} algılandı!${mmTxt}`, 4500);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Ölçek testi hatası: ${err.message}`;
+  }
+}
+
 function applyHealthResult(data) {
   _lastHealthCheckTs = Date.now();
   state.backendOnline = true;
@@ -888,6 +982,7 @@ function applyHealthResult(data) {
   }
   updateBackendBadge();
   updateAuthBanner();
+  if (!state.authRequired || state.authenticated) refreshCloudPoolStatus();
   const pairModal = $("modal-pair");
   if (pairModal && !pairModal.hidden) renderPairModalState();
   maybeRefreshForServerVersion(data.version);
@@ -1290,8 +1385,22 @@ function bindEvents() {
     const next = e.currentTarget.getAttribute("aria-pressed") !== "true";
     e.currentTarget.setAttribute("aria-pressed", String(next));
     $("caliper-box").hidden = !next;
+    if (next && $("btn-lay-flat")) $("btn-lay-flat").setAttribute("aria-pressed", "false");
     viewport.setCaliperMode(next);
   });
+  if ($("btn-lay-flat")) {
+    $("btn-lay-flat").addEventListener("click", (e) => {
+      const next = e.currentTarget.getAttribute("aria-pressed") !== "true";
+      e.currentTarget.setAttribute("aria-pressed", String(next));
+      if (next) {
+        $("btn-caliper").setAttribute("aria-pressed", "false");
+        $("caliper-box").hidden = true;
+        showToast(i18n.t("layFlatHint"), 4200);
+      }
+      viewport.setLayFlatMode(next);
+    });
+  }
+  if ($("btn-check-scale")) $("btn-check-scale").addEventListener("click", handleCheckScaleRef);
   $("btn-reset-cam").addEventListener("click", () => viewport.resetCamera());
   $("slider-slice").addEventListener("input", (e) => {
     const pct = parseInt(e.target.value, 10);
@@ -1308,6 +1417,30 @@ function bindEvents() {
   $("btn-trim-base").addEventListener("click", () => {
     const cut = parseFloat($("input-trim-mm").value);
     if (cut > 0) handleServerEdit({ action: "trim_base", cut_height_mm: cut });
+  });
+  if ($("btn-auto-level")) {
+    $("btn-auto-level").addEventListener("click", () => handleServerEdit({ action: "auto_level" }));
+  }
+  if ($("btn-repair-mesh")) {
+    $("btn-repair-mesh").addEventListener("click", () => handleServerEdit({ action: "repair_watertight" }));
+  }
+  if ($("btn-apply-rot")) {
+    $("btn-apply-rot").addEventListener("click", () => {
+      const rx = parseFloat($("rot-x").value) || 0;
+      const ry = parseFloat($("rot-y").value) || 0;
+      const rz = parseFloat($("rot-z").value) || 0;
+      if (Math.abs(rx) + Math.abs(ry) + Math.abs(rz) < 0.05) return;
+      handleServerEdit({ action: "rotate", rx_deg: rx, ry_deg: ry, rz_deg: rz });
+      $("rot-x").value = "0";
+      $("rot-y").value = "0";
+      $("rot-z").value = "0";
+    });
+  }
+  document.querySelectorAll("[data-quick-rot]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [rx, ry, rz] = btn.getAttribute("data-quick-rot").split(",").map(Number);
+      handleServerEdit({ action: "rotate", rx_deg: rx || 0, ry_deg: ry || 0, rz_deg: rz || 0 });
+    });
   });
   $("btn-smooth-mesh").addEventListener("click", () => handleServerEdit({ action: "smooth", iterations: 4 }));
   $("btn-decimate-mesh").addEventListener("click", () => handleServerEdit({ action: "decimate", max_faces: 40000 }));

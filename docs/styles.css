@@ -975,3 +975,16 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   width: 100%;
 }
 #form-pair-auth[hidden] { display: none; }
+
+.field-heading { font-size: 0.84rem; font-weight: 600; color: var(--ink); }
+.rot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  gap: 6px;
+  align-items: center;
+}
+.rot-grid input {
+  text-align: center;
+  padding: 6px 6px;
+  font-family: var(--font-mono);
+}

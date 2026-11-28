@@ -1,5 +1,5 @@
-const CACHE = "scan3d-v2.4.0";
-const VER = "2.4.0";
+const CACHE = "scan3d-v2.5.0";
+const VER = "2.5.0";
 const ASSETS = [
   "./",
   "./index.html",

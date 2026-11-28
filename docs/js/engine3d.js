@@ -225,6 +225,7 @@ export class ScanViewport {
     this.canvas = canvas;
     this.overlay = overlayCanvas;
     this.onCaliperUpdate = opts.onCaliperUpdate || (() => {});
+    this.onFacePick = opts.onFacePick || (() => {});
 
     this.dark = false;
     this.mode = 0; // 0=color, 1=clay, 2=metal, 3=normals
@@ -232,6 +233,7 @@ export class ScanViewport {
     this.showCameras = true;
     this.sliceRatio = 1.0;
     this.caliperMode = false;
+    this.layFlatMode = false;
     this.caliperPts = [];
 
     // Orbit camera state (Z-up spherical coordinates)
@@ -322,9 +324,21 @@ export class ScanViewport {
   setSliceRatio(r) { this.sliceRatio = Math.max(0.02, Math.min(1.0, r)); this.requestRender(); }
   setCaliperMode(on) {
     this.caliperMode = !!on;
-    this.canvas.style.cursor = on ? "crosshair" : "grab";
+    if (on) this.layFlatMode = false;
+    this.canvas.style.cursor = (this.caliperMode || this.layFlatMode) ? "crosshair" : "grab";
     if (!on) this.caliperPts = [];
     this.onCaliperUpdate(null, this.caliperPts.length);
+    this.requestRender();
+  }
+
+  setLayFlatMode(on) {
+    this.layFlatMode = !!on;
+    if (on) {
+      this.caliperMode = false;
+      this.caliperPts = [];
+      this.onCaliperUpdate(null, 0);
+    }
+    this.canvas.style.cursor = (this.caliperMode || this.layFlatMode) ? "crosshair" : "grab";
     this.requestRender();
   }
 
@@ -711,7 +725,7 @@ export class ScanViewport {
     }
   }
 
-  _pickMeshPoint(clientX, clientY) {
+  _pickMeshHit(clientX, clientY) {
     if (!this.mesh || !this._lastMVP) return null;
     const inv = mat4Invert(this._lastMVP);
     if (!inv) return null;
@@ -745,9 +759,10 @@ export class ScanViewport {
       return tmax >= Math.max(0, tmin);
     };
 
-    // Möller–Trumbore ray-triangle hit with chunk AABB acceleration
+    // Möller–Trumbore ray-triangle hit with chunk AABB acceleration (returns exact hit point + face normal)
     const v = this.mesh.positions, idx = this.mesh.indices;
     let bestT = Infinity;
+    let bestNormal = null;
     for (const ch of this.chunks) {
       if (!rayBox(ch.min, ch.max)) continue;
       for (let i = ch.startIdx; i < ch.startIdx + ch.countIdx; i += 3) {
@@ -765,11 +780,28 @@ export class ScanViewport {
         const vv = invDet * (dx * qx + dy * qy + dz * qz);
         if (vv < 0 || u + vv > 1) continue;
         const t = invDet * (e2x * qx + e2y * qy + e2z * qz);
-        if (t > 0.01 && t < bestT) bestT = t;
+        if (t > 0.01 && t < bestT) {
+          bestT = t;
+          let fnx = e1y * e2z - e1z * e2y;
+          let fny = e1z * e2x - e1x * e2z;
+          let fnz = e1x * e2y - e1y * e2x;
+          const fnLen = Math.hypot(fnx, fny, fnz) || 1;
+          fnx /= fnLen; fny /= fnLen; fnz /= fnLen;
+          // Ensure normal points outward toward the camera ray
+          if (fnx * dx + fny * dy + fnz * dz > 0) {
+            fnx = -fnx; fny = -fny; fnz = -fnz;
+          }
+          bestNormal = [fnx, fny, fnz];
+        }
       }
     }
     if (!Number.isFinite(bestT)) return null;
-    return [ox + dx * bestT, oy + dy * bestT, oz + dz * bestT];
+    return { point: [ox + dx * bestT, oy + dy * bestT, oz + dz * bestT], normal: bestNormal || [0, 0, 1] };
+  }
+
+  _pickMeshPoint(clientX, clientY) {
+    const h = this._pickMeshHit(clientX, clientY);
+    return h ? h.point : null;
   }
 
   _bindInteractions() {
@@ -826,7 +858,12 @@ export class ScanViewport {
     const endPtr = (e) => {
       pointers.delete(e.pointerId);
       if (pointers.size === 0) dragging = false;
-      if (!moved && this.caliperMode) {
+      if (!moved && this.layFlatMode) {
+        const hit = this._pickMeshHit(e.clientX, e.clientY);
+        if (hit) {
+          this.onFacePick(hit.normal, hit.point);
+        }
+      } else if (!moved && this.caliperMode) {
         const hit = this._pickMeshPoint(e.clientX, e.clientY);
         if (hit) {
           if (this.caliperPts.length >= 2) this.caliperPts = [hit];

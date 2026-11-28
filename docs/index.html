@@ -8,7 +8,7 @@
   <title>Scan3D v2 — AI 3D &amp; COLMAP+OpenMVS Tarayıcı</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
-  <link rel="stylesheet" href="./styles.css?v=2.4.0" />
+  <link rel="stylesheet" href="./styles.css?v=2.5.0" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">İçeriğe geç</a>
@@ -115,6 +115,9 @@
             <span class="hud-chip" id="hud-frames">
               <strong id="val-frames">0</strong> <span data-i18n="framesCount">kare</span>
             </span>
+            <span class="hud-chip" id="hud-tilt" hidden>
+              <span data-i18n="tiltLabel">Eğim</span>: <strong id="val-tilt">--°</strong>
+            </span>
             <span class="hud-chip" id="hud-mat-status" hidden>
               <strong id="val-mat-status" data-i18n="matSearching">ArUco Mat Aranıyor...</strong>
             </span>
@@ -208,20 +211,46 @@
             <div class="field">
               <label for="opt-ai-provider" data-i18n="aiEngine">3D AI Motoru</label>
               <select id="opt-ai-provider">
-                <option value="auto" selected>Otomatik En İyi (GPU SOTA → Yerel TripoSR)</option>
+                <option value="auto" selected>Otomatik En İyi PBR (TRELLIS.2 / Hunyuan3D-2.1 / TripoSG → TripoSR)</option>
+                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (1–4 Açı • PBR Doku)</option>
+                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360° • PBR)</option>
+                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku • 1024px)</option>
+                <option value="triposg">VAST-AI TripoSG (Keskin 3D + PBR Doku)</option>
+                <option value="trellis">TRELLIS Çoklu Açı (PBR Doku)</option>
+                <option value="hi3dgen">Stable-X Hi3DGen (Keskin Geometri + Renk Projeksiyonu)</option>
                 <option value="local_triposr">Yerel TripoSR (100% Kasa CPU • Sınırsız)</option>
-                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360° • HF Token)</option>
-                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (PBR Doku + 3D • HF Token)</option>
-                <option value="hi3dgen">Stable-X Hi3DGen (Keskin Geometri • HF Token)</option>
-                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku • HF Token)</option>
-                <option value="trellis">TRELLIS Çoklu Açı (PBR Doku • HF Token)</option>
               </select>
+              <small id="cloud-pool-status" class="mono muted-txt">Bulut HF GPU havuzu kontrol ediliyor...</small>
             </div>
             <div class="callout-card">
-              <strong>İpucu — En İyi 3D Sonuç İçin</strong>
-              <p>Tek fotoğraf atabilir veya <strong>Ön, Arka, Sol, Sağ</strong> 4 açı çekebilirsiniz. Bulut GPU kotası dolsa bile <strong>Yerel TripoSR</strong> sınırsız tam 360° üretir.</p>
+              <strong>İpucu — Endüstriyel 3D Kalite İçin</strong>
+              <p>Nesneyi mat/kontrast bir zemine koyup <strong>göz hizasında</strong> 1–4 açı (Ön/Arka/Sol/Sağ) çekin. Gerçek mm ölçek için yanına <strong>1 TL (26.15 mm)</strong> veya <strong>Kredi Kartı</strong> bırakabilirsiniz.</p>
             </div>
           </div>
+
+          <!-- Metric Scale Reference (1 TL Coin / ISO Credit Card) -->
+          <div class="field" id="field-scale-ref">
+            <label for="opt-scale-ref" data-i18n="scaleRefLabel">Otomatik Ölçek Referansı (1 TL / Kart)</label>
+            <div class="inline-form">
+              <select id="opt-scale-ref">
+                <option value="auto" selected>Otomatik (1 TL veya Kredi Kartı)</option>
+                <option value="coin_1tl">1 TL Madeni Para (26.15 mm)</option>
+                <option value="credit_card">Kredi / Banka Kartı (85.6 × 54 mm)</option>
+                <option value="none">Yok (Manuel mm kullan)</option>
+              </select>
+              <button type="button" id="btn-check-scale" class="btn secondary sm" data-i18n="checkScaleRef">Ölç</button>
+            </div>
+            <small id="scale-ref-status" class="mono muted-txt"></small>
+          </div>
+
+          <label class="check-row">
+            <input id="opt-auto-level" type="checkbox" checked />
+            <span data-i18n="autoLevelLabel">Otomatik doğrult (yamukluğu gider, Z=0)</span>
+          </label>
+          <label class="check-row">
+            <input id="opt-clean-bg" type="checkbox" checked />
+            <span data-i18n="cleanBgLabel">Parlak zemin / yansıma temizle (RMBG-1.4)</span>
+          </label>
 
           <!-- COLMAP + OpenMVS Fields -->
           <div id="mvs-only-fields" class="panel-group" hidden>
@@ -350,6 +379,7 @@
             <button type="button" id="btn-wire" class="vp-btn" aria-pressed="false" data-i18n="wireframe">Tel Kafes</button>
             <button type="button" id="btn-cams" class="vp-btn active" aria-pressed="true" data-i18n="cameras">Kameralar</button>
             <button type="button" id="btn-caliper" class="vp-btn" aria-pressed="false" data-i18n="caliper">Kumpas</button>
+            <button type="button" id="btn-lay-flat" class="vp-btn" aria-pressed="false" data-i18n="layFlat">Yüzeye Oturt</button>
             <button type="button" id="btn-reset-cam" class="vp-btn" data-i18n="resetView">Sıfırla</button>
           </div>
         </div>
@@ -435,8 +465,30 @@
               <button type="button" id="btn-trim-base" class="btn secondary sm" data-i18n="applyTrim">Tabanı Kes</button>
             </div>
             <div class="btn-row">
+              <button type="button" id="btn-auto-level" class="btn secondary sm" data-i18n="autoLevelBtn">Otomatik Doğrult</button>
+              <button type="button" id="btn-repair-mesh" class="btn secondary sm" data-i18n="repairWatertightBtn">Su Geçirmez Onar</button>
+            </div>
+            <div class="btn-row">
               <button type="button" id="btn-smooth-mesh" class="btn ghost sm" data-i18n="applySmooth">Yumuşat</button>
               <button type="button" id="btn-decimate-mesh" class="btn ghost sm" data-i18n="applyDecimate">QEM Sadeleştir (40K)</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <span class="field-heading" data-i18n="fineRotateLabel">Hassas Açı Düzeltme (X / Y / Z °)</span>
+              <span class="mono">±0.5°</span>
+            </div>
+            <div class="rot-grid">
+              <input id="rot-x" type="number" step="0.5" min="-180" max="180" value="0" aria-label="X ekseni açısı (derece)" title="X açısı (°)" />
+              <input id="rot-y" type="number" step="0.5" min="-180" max="180" value="0" aria-label="Y ekseni açısı (derece)" title="Y açısı (°)" />
+              <input id="rot-z" type="number" step="0.5" min="-180" max="180" value="0" aria-label="Z ekseni açısı (derece)" title="Z açısı (°)" />
+              <button type="button" id="btn-apply-rot" class="btn primary sm" data-i18n="applyRotate">Döndür</button>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn ghost sm" data-quick-rot="90,0,0">+90° X</button>
+              <button type="button" class="btn ghost sm" data-quick-rot="0,90,0">+90° Y</button>
+              <button type="button" class="btn ghost sm" data-quick-rot="0,0,90">+90° Z</button>
             </div>
           </div>
         </div>
@@ -564,6 +616,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="./js/app.js?v=2.4.0"></script>
+  <script type="module" src="./js/app.js?v=2.5.0"></script>
 </body>
 </html>

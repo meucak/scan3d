@@ -35,6 +35,8 @@ export class CameraCaptureEngine {
     this.sharpness = 0;
     this.stability = 1;
     this.headingDeg = null;
+    this.tiltDeg = null;
+    this.rollDeg = null;
     this.capturedSectors = new Set();
     this._lastAutoTs = 0;
     this._boundOrient = (ev) => this._onDeviceOrientation(ev);
@@ -147,6 +149,13 @@ export class CameraCaptureEngine {
     if (typeof ev.alpha === "number" && Number.isFinite(ev.alpha)) {
       this.headingDeg = (360 - ev.alpha) % 360;
     }
+    if (typeof ev.beta === "number" && Number.isFinite(ev.beta)) {
+      // Portrait handheld eye-level camera has beta ≈ 90°; measure pitch deviation from level horizon
+      this.tiltDeg = Math.round(Math.abs(ev.beta - 90));
+    }
+    if (typeof ev.gamma === "number" && Number.isFinite(ev.gamma)) {
+      this.rollDeg = Math.round(ev.gamma);
+    }
   }
 
   _startAnalysisLoop() {
@@ -192,6 +201,8 @@ export class CameraCaptureEngine {
         sharpness: this.sharpness,
         stability: this.stability,
         headingDeg: this.headingDeg,
+        tiltDeg: this.tiltDeg,
+        rollDeg: this.rollDeg,
         sector,
         sectorsCount: this.capturedSectors.size,
       });

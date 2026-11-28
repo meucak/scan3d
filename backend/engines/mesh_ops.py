@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import itertools
 import math
 import numpy as np
 from scipy import sparse
@@ -605,3 +606,464 @@ def load_external_mesh(
     mesh = rescale_mesh(mesh, target_max_mm=target_max_mm)
     mesh = center_and_seat_on_bed(mesh)
     return mesh, orig_glb_bytes
+
+
+def _all_24_cube_rotations() -> List[np.ndarray]:
+    """Generate all 24 proper (det = +1) right-handed cardinal-axis permutation matrices."""
+    rots: List[np.ndarray] = []
+    eye = np.eye(3, dtype=np.float64)
+    for perm in itertools.permutations((0, 1, 2)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            M = np.vstack([signs[i] * eye[perm[i]] for i in range(3)])
+            if np.linalg.det(M) > 0.5:
+                rots.append(M)
+    return rots
+
+
+_CUBE_ROTS_24 = _all_24_cube_rotations()
+
+
+def auto_level_mesh(
+    mesh: MeshData,
+    max_correction_deg: float = 55.0,
+    force: bool = False,
+) -> Tuple[MeshData, Dict[str, Any]]:
+    """
+    Straighten tilted 3D scans (e.g. handheld angled phone photos) without flipping the object onto its side!
+    Finds the dominant orthogonal planar frame via area-weighted surface-normal clustering (falling back
+    to area-weighted PCA for purely organic shapes), snaps to the nearest of the 24 proper cardinal-axis
+    orientations (minimum geodesic rotation angle), and re-seats cleanly onto Z = 0.
+    """
+    v = mesh.vertices.astype(np.float64)
+    f = mesh.faces
+    if len(v) < 8 or len(f) < 4:
+        return center_and_seat_on_bed(mesh), {"applied": False, "correction_deg": 0.0, "method": "none"}
+
+    v0 = v[f[:, 0]]
+    v1 = v[f[:, 1]]
+    v2 = v[f[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    dbl_areas = np.linalg.norm(cross, axis=1)
+    total_area = float(np.sum(dbl_areas))
+    if total_area < 1e-9:
+        return center_and_seat_on_bed(mesh), {"applied": False, "correction_deg": 0.0, "method": "none"}
+
+    valid = dbl_areas > 1e-12
+    fn = cross[valid] / dbl_areas[valid, None]
+    w = dbl_areas[valid] / total_area
+
+    # Fold antipodal normals into a canonical hemisphere so parallel opposing faces (front/back, top/bottom) reinforce!
+    flip = (fn[:, 2] < -1e-6) | ((np.abs(fn[:, 2]) <= 1e-6) & ((fn[:, 1] < -1e-6) | ((np.abs(fn[:, 1]) <= 1e-6) & (fn[:, 0] < 0))))
+    fn_hemi = np.where(flip[:, None], -fn, fn)
+
+    # Spherical histogram over (theta in [0, pi/2], phi in [-pi, pi]) with 18x36 bins (~10 deg resolution)
+    az = np.arctan2(fn_hemi[:, 1], fn_hemi[:, 0])
+    el = np.arccos(np.clip(fn_hemi[:, 2], 0.0, 1.0))
+    b_el = np.clip((el / (0.5 * math.pi) * 18).astype(int), 0, 17)
+    b_az = np.clip(((az + math.pi) / (2.0 * math.pi) * 36).astype(int), 0, 35)
+    bin_idx = b_el * 36 + b_az
+    hist = np.bincount(bin_idx, weights=w, minlength=18 * 36)
+
+    def _cluster_axis(mask_pool: np.ndarray) -> Tuple[Optional[np.ndarray], float]:
+        if not np.any(mask_pool):
+            return None, 0.0
+        h_sub = np.bincount(bin_idx[mask_pool], weights=w[mask_pool], minlength=18 * 36)
+        best_b = int(np.argmax(h_sub))
+        if h_sub[best_b] <= 1e-5:
+            return None, 0.0
+        seed_m = mask_pool & (bin_idx == best_b)
+        seed_v = np.sum(fn_hemi[seed_m] * w[seed_m, None], axis=0)
+        sn = float(np.linalg.norm(seed_v))
+        if sn < 1e-9:
+            return None, 0.0
+        seed_v /= sn
+        # Refine using all triangles within 14 deg of the seed normal (antipode-aware)
+        dots = fn @ seed_v
+        near = mask_pool & (np.abs(dots) >= math.cos(math.radians(14.0)))
+        support = float(np.sum(w[near]))
+        if support <= 1e-5:
+            return seed_v, 0.0
+        aligned = np.where(dots[near, None] >= 0.0, fn[near], -fn[near])
+        avg = np.sum(aligned * w[near, None], axis=0)
+        an = float(np.linalg.norm(avg))
+        return (avg / an if an > 1e-9 else seed_v), support
+
+    n1, sup1 = _cluster_axis(np.ones(len(fn), dtype=bool))
+    n2, sup2 = (None, 0.0)
+    if n1 is not None:
+        orth_pool = np.abs(fn @ n1) < 0.25  # Within ~14.5 deg of perpendicular to n1
+        n2, sup2 = _cluster_axis(orth_pool)
+
+    method = "planar_normals"
+    if n1 is not None and n2 is not None and (sup1 + sup2) >= 0.10:
+        # Gram-Schmidt orthogonal frame from dominant planar faces (CAD / box / multimeter / bracket)
+        u1 = n1 / np.linalg.norm(n1)
+        u2 = n2 - float(np.dot(n2, u1)) * u1
+        u2_norm = float(np.linalg.norm(u2))
+        if u2_norm > 1e-6:
+            u2 /= u2_norm
+            u3 = np.cross(u1, u2)
+            B = np.column_stack([u1, u2, u3])
+        else:
+            B = None
+    else:
+        B = None
+
+    if B is None:
+        # Organic / curved object fallback: area-weighted face-centroid PCA
+        method = "pca"
+        tri_centers = (v0[valid] + v1[valid] + v2[valid]) / 3.0
+        mean_c = np.sum(tri_centers * w[:, None], axis=0)
+        diff = tri_centers - mean_c
+        cov = (diff * w[:, None]).T @ diff
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        order = np.argsort(eigvals)[::-1]
+        B = eigvecs[:, order]
+        if np.linalg.det(B) < 0:
+            B[:, 2] *= -1.0
+
+    # Pick the proper rotation R = P @ B.T closest to Identity (minimum rotation angle!)
+    best_R = np.eye(3, dtype=np.float64)
+    best_trace = -10.0
+    for P in _CUBE_ROTS_24:
+        R = P @ B.T
+        tr = float(np.trace(R))
+        if tr > best_trace:
+            best_trace = tr
+            best_R = R
+
+    cos_ang = float(np.clip(0.5 * (best_trace - 1.0), -1.0, 1.0))
+    angle_deg = math.degrees(math.acos(cos_ang))
+
+    min_deg = 0.2 if force else 0.45
+    if angle_deg < min_deg or (not force and angle_deg > max_correction_deg):
+        return center_and_seat_on_bed(mesh), {
+            "applied": False,
+            "correction_deg": round(angle_deg, 2),
+            "method": method,
+        }
+
+    out = mesh.copy()
+    center = v.mean(axis=0)
+    out.vertices = ((v - center) @ best_R.T + center).astype(np.float32)
+    out = center_and_seat_on_bed(out)
+    return out, {
+        "applied": True,
+        "correction_deg": round(angle_deg, 2),
+        "method": method,
+    }
+
+
+def lay_flat_on_normal(mesh: MeshData, face_normal: Sequence[float]) -> MeshData:
+    """Rotate mesh so the selected outward surface normal points straight down (-Z) onto the print bed."""
+    if len(mesh.vertices) == 0:
+        return mesh
+    n = np.asarray(face_normal, dtype=np.float64).reshape(3)
+    ln = float(np.linalg.norm(n))
+    if ln < 1e-9:
+        return center_and_seat_on_bed(mesh)
+    n /= ln
+    target = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    c = float(np.dot(n, target))
+
+    if c >= 0.999999:
+        return center_and_seat_on_bed(mesh)
+    if c <= -0.999999:
+        # 180 deg flip around X axis
+        R = np.diag([1.0, -1.0, -1.0])
+    else:
+        axis = np.cross(n, target)
+        s = float(np.linalg.norm(axis))
+        k = axis / s
+        K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]], dtype=np.float64)
+        R = np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+
+    out = mesh.copy()
+    v = out.vertices.astype(np.float64)
+    center = v.mean(axis=0)
+    out.vertices = ((v - center) @ R.T + center).astype(np.float32)
+    return center_and_seat_on_bed(out)
+
+
+def rotate_mesh_euler(
+    mesh: MeshData,
+    rx_deg: float = 0.0,
+    ry_deg: float = 0.0,
+    rz_deg: float = 0.0,
+) -> MeshData:
+    """Apply precision extrinsic XYZ Euler rotation (degrees) around mesh center and re-seat on Z=0."""
+    if len(mesh.vertices) == 0 or (abs(rx_deg) < 1e-4 and abs(ry_deg) < 1e-4 and abs(rz_deg) < 1e-4):
+        return center_and_seat_on_bed(mesh)
+    rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(rx), -math.sin(rx)], [0.0, math.sin(rx), math.cos(rx)]])
+    Ry = np.array([[math.cos(ry), 0.0, math.sin(ry)], [0.0, 1.0, 0.0], [-math.sin(ry), 0.0, math.cos(ry)]])
+    Rz = np.array([[math.cos(rz), -math.sin(rz), 0.0], [math.sin(rz), math.cos(rz), 0.0], [0.0, 0.0, 1.0]])
+    R = Rz @ Ry @ Rx
+
+    out = mesh.copy()
+    v = out.vertices.astype(np.float64)
+    center = v.mean(axis=0)
+    out.vertices = ((v - center) @ R.T + center).astype(np.float32)
+    return center_and_seat_on_bed(out)
+
+
+def _voxel_remesh_watertight(mesh: MeshData, pitch_res: int = 128) -> MeshData:
+    """Guaranteed-manifold, guaranteed-watertight voxel remesh fallback preserving RGB colors via KDTree."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    from skimage.measure import marching_cubes
+    import trimesh
+
+    v = mesh.vertices.astype(np.float64)
+    f = mesh.faces.astype(np.int32)
+    ext = v.max(axis=0) - v.min(axis=0)
+    max_span = float(np.max(ext))
+    if max_span < 1e-5:
+        return mesh
+    pitch = max_span / float(pitch_res)
+
+    tm = trimesh.Trimesh(vertices=v, faces=f, process=False)
+    vg = tm.voxelized(pitch=pitch)
+    mat = vg.matrix.astype(bool)
+    # Pad by 2 empty voxels on all faces so Marching Cubes ALWAYS produces a 100% closed watertight manifold!
+    padded = np.pad(mat, 2, mode="constant", constant_values=False)
+    filled = ndimage.binary_fill_holes(padded)
+    # Slight Gaussian field smoothing removes stair-stepping while keeping edges crisp
+    sdf = ndimage.gaussian_filter(filled.astype(np.float32), sigma=0.65)
+    mc_v, mc_f, _, _ = marching_cubes(sdf, level=0.5)
+    # Convert padded grid coordinates back to world millimeters
+    origin = vg.translation - 2.0 * pitch
+    new_v = (mc_v * pitch + origin).astype(np.float32)
+    new_f = mc_f.astype(np.int32)
+
+    new_c = None
+    if mesh.colors is not None and len(mesh.colors) == len(mesh.vertices) and len(new_v) > 0:
+        tree = cKDTree(mesh.vertices)
+        _, nn = tree.query(new_v, k=1)
+        new_c = mesh.colors[nn].astype(np.uint8)
+
+    out = MeshData(new_v, new_f, new_c, mesh.camera_poses, mesh.metadata)
+    out = remove_degenerate_and_unused(out)
+    out = keep_largest_component(out)
+    out = ensure_outward_winding(out)
+    if len(out.faces) > 85000:
+        out = qem_simplify_mesh(out, target_faces=75000)
+    return center_and_seat_on_bed(out)
+
+
+def repair_non_manifold_and_watertight(mesh: MeshData, allow_voxel_fallback: bool = True) -> MeshData:
+    """
+    Industrial 3D-print topology repair:
+      1. Drop duplicate/degenerate faces & keep main component
+      2. Iteratively prune non-manifold fin/flap triangles (edges shared by >2 faces)
+      3. Cap all open boundary loops & fix winding
+      4. If heavy self-intersections/cables still leave non-manifold/open edges, voxel-remesh to 100% watertight manifold!
+    """
+    if len(mesh.vertices) < 4 or len(mesh.faces) < 4:
+        return mesh
+
+    cur = remove_degenerate_and_unused(mesh)
+    # Deduplicate identical triangles (order-invariant vertex triple)
+    f_sorted = np.sort(cur.faces, axis=1)
+    _, uniq_idx = np.unique(f_sorted, axis=0, return_index=True)
+    if len(uniq_idx) < len(cur.faces):
+        cur = MeshData(cur.vertices, cur.faces[np.sort(uniq_idx)], cur.colors, cur.camera_poses, cur.metadata)
+        cur = remove_degenerate_and_unused(cur)
+
+    cur = keep_largest_component(cur)
+
+    # Iteratively prune non-manifold fin/flap triangles (prefers dropping triangles that also have open edges or tiny area)
+    for _ in range(8):
+        f = cur.faces
+        if len(f) < 4:
+            break
+        m = len(f)
+        e01 = f[:, [0, 1]]
+        e12 = f[:, [1, 2]]
+        e20 = f[:, [2, 0]]
+        all_e = np.vstack([e01, e12, e20])
+        lo = np.minimum(all_e[:, 0], all_e[:, 1]).astype(np.int64)
+        hi = np.maximum(all_e[:, 0], all_e[:, 1]).astype(np.int64)
+        keys = (lo << 32) | hi
+        uniq_k, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+        nm_edge_mask = counts > 2
+        if not np.any(nm_edge_mask):
+            break
+
+        edge_cnts_per_he = counts[inv].reshape(3, m)
+        # Count how many open edges & non-manifold edges each face touches
+        face_open = np.sum(edge_cnts_per_he == 1, axis=0)
+        face_nm = np.sum(edge_cnts_per_he > 2, axis=0)
+        v = cur.vertices
+        areas = 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1)
+
+        # First priority: drop flap/fin faces that have both a non-manifold edge AND >=1 free boundary edge
+        drop = (face_nm > 0) & (face_open > 0)
+        if not np.any(drop):
+            # Otherwise drop the smallest-area triangle on each non-manifold edge
+            drop = np.zeros(m, dtype=bool)
+            nm_keys = np.where(nm_edge_mask)[0]
+            # Group half-edges by key for non-manifold keys only
+            he_face = np.tile(np.arange(m, dtype=np.int32), 3)
+            he_is_nm = nm_edge_mask[inv]
+            nm_inv = inv[he_is_nm]
+            nm_faces = he_face[he_is_nm]
+            order = np.argsort(nm_inv)
+            nm_inv = nm_inv[order]
+            nm_faces = nm_faces[order]
+            splits = np.flatnonzero(np.diff(nm_inv)) + 1
+            groups = np.split(nm_faces, splits)
+            for grp in groups:
+                uniq_g = np.unique(grp)
+                if len(uniq_g) > 2:
+                    # Drop excess smallest-area faces on this edge
+                    g_ord = uniq_g[np.argsort(areas[uniq_g])]
+                    for fi in g_ord[: len(uniq_g) - 2]:
+                        drop[fi] = True
+
+        if not np.any(drop) or int(np.sum(~drop)) < 4:
+            break
+        cur = MeshData(cur.vertices, f[~drop], cur.colors, cur.camera_poses, cur.metadata)
+        cur = remove_degenerate_and_unused(cur)
+        cur = keep_largest_component(cur)
+
+    cur = close_open_boundary_loops(cur)
+    cur = ensure_outward_winding(cur)
+    boundary, non_manifold, _ = edge_topology_stats(cur.vertices, cur.faces)
+
+    if (boundary > 0 or non_manifold > 0) and allow_voxel_fallback:
+        try:
+            remeshed = _voxel_remesh_watertight(cur, pitch_res=120)
+            b2, nm2, _ = edge_topology_stats(remeshed.vertices, remeshed.faces)
+            if b2 == 0 and nm2 == 0 and len(remeshed.faces) >= 100:
+                return remeshed
+        except Exception:
+            pass
+
+    return center_and_seat_on_bed(cur)
+
+
+def mesh_colors_are_flat(mesh: MeshData, std_thresh: float = 4.5) -> bool:
+    """Return True if mesh lacks vertex colors or is uniform flat gray (e.g. shape-only Hi3DGen/fallback)."""
+    if mesh.colors is None or len(mesh.colors) != len(mesh.vertices) or len(mesh.colors) == 0:
+        return True
+    return float(np.std(mesh.colors.astype(np.float32))) < std_thresh
+
+
+def project_colors_from_frames(
+    mesh: MeshData,
+    frames: Sequence[Any],
+    isolated_views: Optional[Sequence[Tuple[np.ndarray, Optional[np.ndarray]]]] = None,
+) -> MeshData:
+    """
+    Zero-GPU Multi-View Orthographic Color Projection with Z-Buffer Self-Occlusion Culling!
+    Transfers vivid real-world RGB colors from 1..4 phone photos (Front -Y, Back +Y, Left -X, Right +X)
+    onto shape-only / untextured meshes (e.g. Hi3DGen or Hunyuan /shape_generation fallback).
+    """
+    from scipy.spatial import cKDTree
+
+    if len(mesh.vertices) == 0 or len(mesh.faces) == 0 or not frames:
+        return mesh
+
+    v = mesh.vertices.astype(np.float64)
+    vn = compute_vertex_normals(mesh.vertices, mesh.faces).astype(np.float64)
+
+    # Canonical orthogonal views matching Scan3D's 1..4 photo order: Front(-Y), Back(+Y), Left(-X), Right(+X)
+    # Each tuple: (view_dir_toward_camera, cam_right_axis, cam_up_axis)
+    cam_basis = [
+        (np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),   # Front
+        (np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),   # Back
+        (np.array([-1.0, 0.0, 0.0]), np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])),  # Left
+        (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])),    # Right
+    ]
+
+    views: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+    if isolated_views:
+        for rgb, alpha in isolated_views[:4]:
+            views.append((rgb, alpha))
+    else:
+        for fr in frames[:4]:
+            views.append((fr.rgb, None))
+
+    n_verts = len(v)
+    acc_rgb = np.zeros((n_verts, 3), dtype=np.float64)
+    acc_w = np.zeros(n_verts, dtype=np.float64)
+    zgrid_res = 160
+
+    for idx, (rgb, alpha) in enumerate(views):
+        if idx >= len(cam_basis):
+            break
+        view_dir, cam_r, cam_u = cam_basis[idx]
+        img_h, img_w = rgb.shape[:2]
+
+        # Crop image coordinates tightly to segmented foreground bbox when alpha mask is available
+        if alpha is not None and alpha.shape[:2] == (img_h, img_w):
+            ys, xs = np.where(alpha > 0.35)
+            if len(ys) >= 32:
+                y0, y1 = int(ys.min()), int(ys.max())
+                x0, x1 = int(xs.min()), int(xs.max())
+            else:
+                x0, y0, x1, y1 = 0, 0, img_w - 1, img_h - 1
+        else:
+            x0, y0, x1, y1 = 0, 0, img_w - 1, img_h - 1
+
+        u_coord = v @ cam_r
+        v_coord = v @ cam_u
+        z_cam = v @ view_dir  # Higher = closer to camera
+
+        u_min, u_max = float(u_coord.min()), float(u_coord.max())
+        v_min, v_max = float(v_coord.min()), float(v_coord.max())
+        u_span = max(u_max - u_min, 1e-6)
+        v_span = max(v_max - v_min, 1e-6)
+        z_span = max(float(z_cam.max() - z_cam.min()), 1e-6)
+
+        un = np.clip((u_coord - u_min) / u_span, 0.0, 1.0)
+        vn_img = np.clip(1.0 - (v_coord - v_min) / v_span, 0.0, 1.0)
+
+        # Fast vectorized Z-buffer occlusion check on 160x160 orthographic grid
+        gx = np.clip((un * (zgrid_res - 1)).astype(np.int32), 0, zgrid_res - 1)
+        gy = np.clip((vn_img * (zgrid_res - 1)).astype(np.int32), 0, zgrid_res - 1)
+        zbuf = np.full((zgrid_res, zgrid_res), -1e18, dtype=np.float64)
+        np.maximum.at(zbuf, (gy, gx), z_cam)
+
+        ndotv = vn @ view_dir
+        visible = (ndotv > 0.08) & (z_cam >= zbuf[gy, gx] - 0.06 * z_span)
+        if not np.any(visible):
+            continue
+
+        px = np.clip(np.round(x0 + un[visible] * max(1, x1 - x0)).astype(np.int32), 0, img_w - 1)
+        py = np.clip(np.round(y0 + vn_img[visible] * max(1, y1 - y0)).astype(np.int32), 0, img_h - 1)
+        sampled_rgb = rgb[py, px].astype(np.float64)
+        w_vis = np.power(np.clip(ndotv[visible], 0.0, 1.0), 2.2)
+        if alpha is not None and alpha.shape[:2] == (img_h, img_w):
+            a_s = np.clip(alpha[py, px].astype(np.float64), 0.0, 1.0)
+            w_vis = w_vis * np.where(a_s > 0.25, a_s, 0.0)
+
+        vis_idx = np.flatnonzero(visible)
+        acc_rgb[vis_idx] += sampled_rgb * w_vis[:, None]
+        acc_w[vis_idx] += w_vis
+
+    painted = acc_w > 1e-4
+    if not np.any(painted):
+        return mesh
+
+    final_rgb = np.zeros((n_verts, 3), dtype=np.float64)
+    final_rgb[painted] = acc_rgb[painted] / acc_w[painted, None]
+
+    if not np.all(painted):
+        # Smoothly propagate colors to unseen undersides/crevices from nearest visible vertices
+        unpainted = ~painted
+        tree = cKDTree(v[painted])
+        k_nn = min(4, int(np.sum(painted)))
+        dists, nn = tree.query(v[unpainted], k=k_nn)
+        painted_cols = final_rgb[painted]
+        if k_nn == 1:
+            final_rgb[unpainted] = painted_cols[nn]
+        else:
+            inv_d = 1.0 / np.maximum(dists, 1e-4)
+            w_nn = inv_d / np.sum(inv_d, axis=1, keepdims=True)
+            final_rgb[unpainted] = np.sum(painted_cols[nn] * w_nn[:, :, None], axis=1)
+
+    out = mesh.copy()
+    out.colors = np.clip(np.round(final_rgb), 0, 255).astype(np.uint8)
+    return out

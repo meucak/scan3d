@@ -105,9 +105,62 @@ class RembgSegmenter:
         return np.clip(alpha, 0.0, 1.0)
 
 
-def segment_foreground_mask(rgb: np.ndarray, quality: str = "fast", threshold: float = 0.42) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (binary_bool_mask, float_alpha_0_1) using best available local ONNX segmenter."""
-    for q in (quality, "fast", "balanced", "hq"):
+def _suppress_specular_ground_halo(rgb: np.ndarray, mask: np.ndarray, alpha: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Reduce glossy-table reflections & glare fringes attached to the bottom edge of the segmented object.
+    Samples corner border color as desk background and trims low-alpha high-glare / desk-colored halos,
+    then retains the largest coherent object component.
+    """
+    h, w = mask.shape[:2]
+    ys, xs = np.where(mask)
+    if len(ys) < 64:
+        return mask, alpha
+
+    y_min, y_max = int(ys.min()), int(ys.max())
+    obj_h = max(1, y_max - y_min)
+    lower_band = np.zeros_like(mask)
+    lower_band[y_min + int(0.68 * obj_h) : y_max + 1, :] = True
+
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # Estimate desk background Lab color from the non-object border ring
+    bg_m = ~mask
+    if int(bg_m.sum()) > 100:
+        bg_lab = np.median(lab[bg_m], axis=0)
+        delta_e = np.linalg.norm(lab - bg_lab.reshape(1, 1, 3), axis=2)
+    else:
+        delta_e = np.full((h, w), 99.0, dtype=np.float32)
+
+    # Trim specular mirror reflection (bright low-saturation glare) or desk-matching soft halo in lower 32%
+    glare_halo = lower_band & (alpha < 0.72) & (hsv[:, :, 2] > 218) & (hsv[:, :, 1] < 42)
+    desk_bleed = lower_band & (alpha < 0.62) & (delta_e < 15.5)
+
+    clean = mask & (~glare_halo) & (~desk_bleed)
+    clean_a = alpha.copy()
+    clean_a[glare_halo | desk_bleed] = 0.0
+
+    # Keep the largest connected foreground component (drops stray background bottles / cables / glints)
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats((clean.astype(np.uint8) * 255), connectivity=8)
+    if n_lbl > 2:
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        best = int(np.argmax(areas)) + 1
+        if areas[best - 1] >= 0.55 * float(np.sum(areas)):
+            clean = labels == best
+            clean_a = np.where(clean, clean_a, 0.0)
+    return clean, clean_a
+
+
+def segment_foreground_mask(
+    rgb: np.ndarray,
+    quality: str = "hq",
+    threshold: float = 0.42,
+    suppress_glare: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (binary_bool_mask, float_alpha_0_1) using best available local ONNX segmenter (BRIA RMBG-1.4 preferred)."""
+    order = (quality, "hq", "balanced", "fast") if quality != "fast" else ("fast", "balanced", "hq")
+    for q in order:
         seg = RembgSegmenter.get_instance(q)
         if seg.available:
             alpha = seg.predict_alpha(rgb)
@@ -117,7 +170,10 @@ def segment_foreground_mask(rgb: np.ndarray, quality: str = "fast", threshold: f
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             m_u8 = cv2.morphologyEx(m_u8, cv2.MORPH_CLOSE, k)
             m_u8 = cv2.morphologyEx(m_u8, cv2.MORPH_OPEN, k)
-            return m_u8 > 0, alpha
+            m_bool = m_u8 > 0
+            if suppress_glare:
+                m_bool, alpha = _suppress_specular_ground_halo(rgb, m_bool, alpha)
+            return m_bool, alpha
     raise FileNotFoundError("No local ONNX segmentation model available")
 
 
@@ -126,14 +182,27 @@ def prepare_isolated_object_image(
     foreground_ratio: float = 0.85,
     bg_color: Tuple[int, int, int] = (127, 127, 127),
     out_size: int = 512,
-    seg_quality: str = "fast",
+    seg_quality: str = "hq",
+    exclude_mask: Optional[np.ndarray] = None,
+    suppress_glare: bool = True,
 ) -> Tuple[Image.Image, np.ndarray]:
     """
-    Remove background with local AI segmenter, crop tightly to object, center with padding
-    on neutral background (exact preprocessing required by TripoSR / Hunyuan3D / TRELLIS).
+    Remove background with local AI segmenter (BRIA RMBG-1.4 1024px / Silueta / U2NetP),
+    optionally exclude reference objects (1 TL coin / credit card), suppress glossy-desk reflections,
+    crop tightly to object, and center with padding on neutral background.
     Returns (PIL_RGB_Image, alpha_float32_HW).
     """
-    mask, alpha = segment_foreground_mask(rgb, quality=seg_quality, threshold=0.38)
+    mask, alpha = segment_foreground_mask(rgb, quality=seg_quality, threshold=0.38, suppress_glare=suppress_glare)
+    if exclude_mask is not None and exclude_mask.shape == mask.shape:
+        mask = mask & (~exclude_mask.astype(bool))
+        alpha = np.where(exclude_mask.astype(bool), 0.0, alpha)
+        # Keep main object after excluding reference coin/card
+        n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats((mask.astype(np.uint8) * 255), connectivity=8)
+        if n_lbl > 2:
+            best = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+            mask = labels == best
+            alpha = np.where(mask, alpha, 0.0)
+
     ys, xs = np.where(mask)
     if len(ys) < 32:
         # Fallback: full image centered
