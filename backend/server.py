@@ -82,7 +82,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -747,10 +747,10 @@ def _run_reconstruction_job(
         bg_decoded = decode_image_bytes(raw_bg, max_side=1024) if raw_bg else None
         orig_glb_bytes: Optional[bytes] = None
 
-        # Industrial Scale Reference Detection (1 TL 26.15 mm / ISO Credit Card 85.60 x 53.98 mm)
+        # Industrial Scale Reference Detection (OPT-IN: default "none", works seamlessly with zero coin/card!)
         scale_ref_mode = str(params.get("scale_ref") or "none").strip().lower()
-        auto_level_on = bool(params.get("auto_level", True))
-        clean_bg_on = bool(params.get("clean_bg", True))
+        auto_level_on = bool(params.get("auto_level", False))
+        clean_bg_on = bool(params.get("clean_bg", False))
         scale_meta: Optional[Dict[str, Any]] = None
         ref_excl_masks: List[Optional[np.ndarray]] = [None] * len(decoded)
         effective_target_mm = float(params["target_size_mm"])
@@ -908,24 +908,37 @@ def _run_reconstruction_job(
         else:
             raise ValueError(f"Bilinmeyen tarama modu: {mode}")
 
-        # Industrial Post-Processing: Auto-level tilt, recover color on shape-only meshes & fix non-manifold edges!
+        # Safe Post-Processing ("Do No Harm"): preserve crisp geometry & original PBR GLB!
+        has_cloud_pbr = bool(orig_glb_bytes and mesh.metadata.get("textured") is True)
+
         if auto_level_on and mode in ("ai3d", "photogrammetry", "orbit"):
             update(92, "Endüstriyel eksen & taban doğrultma (Auto-Level) uygulanıyor...")
             mesh, lvl_info = auto_level_mesh(mesh)
             if lvl_info.get("applied"):
                 mesh.metadata["auto_level"] = lvl_info
-                orig_glb_bytes = None  # Re-exported GLB will reflect leveled Z-up geometry
+                if not has_cloud_pbr:
+                    orig_glb_bytes = None
 
         if mode == "ai3d" and decoded and mesh_colors_are_flat(mesh):
-            update(95, "Fotoğraflardan çoklu açı renk projeksiyonu uygulanıyor...")
-            mesh = project_colors_from_frames(mesh, decoded, isolated_views=isolated_views or None)
+            update(95, "Temiz maskeli çoklu açı renk projeksiyonu uygulanıyor...")
+            # Always isolate object with RMBG before color projection so desk/laptop colors NEVER bleed onto the mesh!
+            proj_views = list(isolated_views)
+            if not proj_views:
+                for fr in decoded[:4]:
+                    try:
+                        _, alpha_m = segment_foreground_mask(fr.rgb, quality="hq", threshold=0.38, suppress_glare=True)
+                        proj_views.append((fr.rgb, alpha_m))
+                    except Exception:
+                        proj_views.append((fr.rgb, None))
+            mesh = project_colors_from_frames(mesh, decoded, isolated_views=proj_views)
             mesh.metadata["color_projected"] = True
-            orig_glb_bytes = None  # Exported GLB must include the newly projected RGB colors!
+            orig_glb_bytes = None
 
-        if mode in ("ai3d", "photogrammetry", "orbit"):
+        # Never clobber a textured cloud PBR GLB automatically; light non-manifold fix runs only on untextured meshes
+        if mode in ("ai3d", "photogrammetry", "orbit") and not has_cloud_pbr:
             st_pre = analyze_mesh(mesh)
             if not st_pre["watertight"] or st_pre["non_manifold_edges"] > 0:
-                update(97, "Non-manifold kenarlar ve açık yüzeyler onarılıyor (su geçirmez)...")
+                update(97, "Non-manifold kenarlar ve açık yüzeyler onarılıyor...")
                 mesh = repair_non_manifold_and_watertight(mesh, allow_voxel_fallback=False)
                 orig_glb_bytes = None
 
@@ -982,9 +995,9 @@ async def api_create_scan(
     bg_cutoff: float = Form(default=0.25),
     solid_mode: str = Form(default="flat_back"),
     smooth_iters: int = Form(default=3),
-    scale_ref: str = Form(default="auto"),
-    auto_level: int = Form(default=1),
-    clean_bg: int = Form(default=1),
+    scale_ref: str = Form(default="none"),
+    auto_level: int = Form(default=0),
+    clean_bg: int = Form(default=0),
     angles_json: str = Form(default="[]"),
 ) -> JSONResponse:
     if mode not in ("ai3d", "photogrammetry", "orbit", "turntable", "relief", "instant"):
@@ -1126,7 +1139,7 @@ def api_scan_thumb(scan_id: str) -> Response:
 
 
 class MeshEditRequest(BaseModel):
-    action: str = Field(..., pattern="^(rescale|trim_base|smooth|decimate|rename|auto_level|lay_flat|rotate|repair_watertight)$")
+    action: str = Field(..., pattern="^(rescale|trim_base|smooth|decimate|rename|auto_level|lay_flat|rotate|repair_watertight|undo)$")
     scale_factor: Optional[float] = None
     target_max_mm: Optional[float] = None
     cut_height_mm: Optional[float] = None
@@ -1152,6 +1165,26 @@ def api_edit_scan(scan_id: str, body: MeshEditRequest) -> Dict[str, Any]:
             meta["name"] = body.name.strip()[:60]
             mp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
+
+    prev_npz = scan_dir / "mesh_prev.npz"
+    cur_npz = scan_dir / "mesh.npz"
+    if body.action == "undo":
+        if not prev_npz.exists():
+            raise HTTPException(status_code=400, detail="Geri alınacak önceki adım bulunamadı.")
+        shutil.copy2(prev_npz, cur_npz)
+        prev_npz.unlink(missing_ok=True)
+        mesh = _load_mesh(scan_dir)
+        (scan_dir / "preview.sc3d").write_bytes(export_preview_bin(mesh))
+        meta["stats"] = analyze_mesh(mesh)
+        meta["can_undo"] = False
+        meta["revision"] = int(meta.get("revision", 1)) + 1
+        mp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
+
+    # Save 1-step Undo snapshot before any geometry edit!
+    if cur_npz.exists():
+        shutil.copy2(cur_npz, prev_npz)
+        meta["can_undo"] = True
 
     mesh = _load_mesh(scan_dir)
     if body.action == "rescale":

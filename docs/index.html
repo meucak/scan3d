@@ -8,7 +8,7 @@
   <title>Scan3D v2 — AI 3D &amp; COLMAP+OpenMVS Tarayıcı</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
-  <link rel="stylesheet" href="./styles.css?v=2.5.0" />
+  <link rel="stylesheet" href="./styles.css?v=2.6.0" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">İçeriğe geç</a>
@@ -211,32 +211,32 @@
             <div class="field">
               <label for="opt-ai-provider" data-i18n="aiEngine">3D AI Motoru</label>
               <select id="opt-ai-provider">
-                <option value="auto" selected>Otomatik En İyi PBR (TRELLIS.2 / Hunyuan3D-2.1 / TripoSG → TripoSR)</option>
-                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (1–4 Açı • PBR Doku)</option>
-                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360° • PBR)</option>
-                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku • 1024px)</option>
-                <option value="triposg">VAST-AI TripoSG (Keskin 3D + PBR Doku)</option>
+                <option value="auto" selected>Otomatik En İyi (4-Açı Hunyuan3D-2mv / 1-Açı Hi3DGen → PBR / TripoSR)</option>
+                <option value="hunyuan2mv">Tencent Hunyuan3D-2mv (1–4 Açı 360° • Hızlı &amp; Keskin)</option>
+                <option value="hi3dgen">Stable-X Hi3DGen (1 Açı Keskin Geometri + Renk Projeksiyonu)</option>
+                <option value="hunyuan21">Tencent Hunyuan3D-2.1 (PBR Doku + 3D • HF Token Önerilir)</option>
+                <option value="trellis2">Microsoft TRELLIS.2 (PBR Doku 1024px • HF Token Önerilir)</option>
+                <option value="triposg">VAST-AI TripoSG (Keskin 3D + PBR • HF Token Önerilir)</option>
                 <option value="trellis">TRELLIS Çoklu Açı (PBR Doku)</option>
-                <option value="hi3dgen">Stable-X Hi3DGen (Keskin Geometri + Renk Projeksiyonu)</option>
                 <option value="local_triposr">Yerel TripoSR (100% Kasa CPU • Sınırsız)</option>
               </select>
               <small id="cloud-pool-status" class="mono muted-txt">Bulut HF GPU havuzu kontrol ediliyor...</small>
             </div>
             <div class="callout-card">
-              <strong>İpucu — Endüstriyel 3D Kalite İçin</strong>
-              <p>Nesneyi mat/kontrast bir zemine koyup <strong>göz hizasında</strong> 1–4 açı (Ön/Arka/Sol/Sağ) çekin. Gerçek mm ölçek için yanına <strong>1 TL (26.15 mm)</strong> veya <strong>Kredi Kartı</strong> bırakabilirsiniz.</p>
+              <strong>İpucu — En Net &amp; Doğru 3D Sonuç İçin</strong>
+              <p>Kart/para koymadan doğrudan <strong>1–4 açı (Ön/Arka/Sol/Sağ)</strong> çekip tarayabilirsiniz. Gerçek mm ölçek isterseniz nesnenin yanına <strong>1 TL</strong> veya <strong>Kredi Kartı</strong> koyup aşağıdan seçin.</p>
             </div>
           </div>
 
-          <!-- Metric Scale Reference (1 TL Coin / ISO Credit Card) -->
+          <!-- Metric Scale Reference (OPT-IN: default none — works cleanly without coin/card!) -->
           <div class="field" id="field-scale-ref">
-            <label for="opt-scale-ref" data-i18n="scaleRefLabel">Otomatik Ölçek Referansı (1 TL / Kart)</label>
+            <label for="opt-scale-ref" data-i18n="scaleRefLabel">Ölçek Referansı (Opsiyonel — 1 TL / Kart)</label>
             <div class="inline-form">
               <select id="opt-scale-ref">
-                <option value="auto" selected>Otomatik (1 TL veya Kredi Kartı)</option>
+                <option value="none" selected>Yok (Kart/Para gerekmez — standart)</option>
+                <option value="auto">Otomatik (1 TL veya Kredi Kartı)</option>
                 <option value="coin_1tl">1 TL Madeni Para (26.15 mm)</option>
                 <option value="credit_card">Kredi / Banka Kartı (85.6 × 54 mm)</option>
-                <option value="none">Yok (Manuel mm kullan)</option>
               </select>
               <button type="button" id="btn-check-scale" class="btn secondary sm" data-i18n="checkScaleRef">Ölç</button>
             </div>
@@ -244,12 +244,12 @@
           </div>
 
           <label class="check-row">
-            <input id="opt-auto-level" type="checkbox" checked />
+            <input id="opt-auto-level" type="checkbox" />
             <span data-i18n="autoLevelLabel">Otomatik doğrult (yamukluğu gider, Z=0)</span>
           </label>
           <label class="check-row">
-            <input id="opt-clean-bg" type="checkbox" checked />
-            <span data-i18n="cleanBgLabel">Parlak zemin / yansıma temizle (RMBG-1.4)</span>
+            <input id="opt-clean-bg" type="checkbox" />
+            <span data-i18n="cleanBgLabel">Parlak zemin ön-temizle (sadece parlak masada aç)</span>
           </label>
 
           <!-- COLMAP + OpenMVS Fields -->
@@ -467,6 +467,7 @@
             <div class="btn-row">
               <button type="button" id="btn-auto-level" class="btn secondary sm" data-i18n="autoLevelBtn">Otomatik Doğrult</button>
               <button type="button" id="btn-repair-mesh" class="btn secondary sm" data-i18n="repairWatertightBtn">Su Geçirmez Onar</button>
+              <button type="button" id="btn-undo-mesh" class="btn ghost sm" disabled data-i18n="undoBtn">Geri Al</button>
             </div>
             <div class="btn-row">
               <button type="button" id="btn-smooth-mesh" class="btn ghost sm" data-i18n="applySmooth">Yumuşat</button>
@@ -616,6 +617,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="./js/app.js?v=2.5.0"></script>
+  <script type="module" src="./js/app.js?v=2.6.0"></script>
 </body>
 </html>

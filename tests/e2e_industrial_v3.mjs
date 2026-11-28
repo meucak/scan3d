@@ -75,27 +75,32 @@ async function main() {
     await page.goto(LOCAL_API, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#backend-pill.online", { timeout: 12000 });
 
-    // 2. Verify Scan view has Scale Reference selector (1 TL + Credit Card), Auto-Level, Clean BG & TripoSG
+    // 2. Verify SAFE defaults (works cleanly WITHOUT credit card / coin, no false laptop-screen scaling!)
     const scaleOpts = await page.$$eval("#opt-scale-ref option", (els) => els.map((e) => e.value));
-    assert(scaleOpts.includes("coin_1tl") && scaleOpts.includes("credit_card") && scaleOpts.includes("auto"), `Missing scale ref options: ${scaleOpts}`);
+    assert(scaleOpts.includes("coin_1tl") && scaleOpts.includes("credit_card") && scaleOpts.includes("auto") && scaleOpts.includes("none"), `Missing scale ref options: ${scaleOpts}`);
+    const defaultScale = await page.$eval("#opt-scale-ref", (el) => el.value);
+    assert(defaultScale === "none", `Default #opt-scale-ref MUST be 'none' so scans without card/coin never false-trigger, got: ${defaultScale}`);
+    assert((await page.isChecked("#opt-auto-level")) === false, "Default #opt-auto-level MUST be unchecked (opt-in)");
+    assert((await page.isChecked("#opt-clean-bg")) === false, "Default #opt-clean-bg MUST be unchecked (opt-in)");
     const aiOpts = await page.$$eval("#opt-ai-provider option", (els) => els.map((e) => e.value));
     assert(aiOpts.includes("triposg"), `Missing triposg in #opt-ai-provider: ${aiOpts}`);
-    assert((await page.locator("#opt-auto-level").count()) === 1, "Missing #opt-auto-level checkbox");
-    assert((await page.locator("#opt-clean-bg").count()) === 1, "Missing #opt-clean-bg checkbox");
-    await runAxe(page, "Desktop Scan View Industrial v2.5 (Light)");
+    await runAxe(page, "Desktop Scan View Industrial v2.6 (Light)");
 
-    // 3. Switch to 3D Studio with demo model & verify Lay-Flat, Auto-Level, Repair Watertight & XYZ tilt controls
+    // 3. Switch to 3D Studio with demo model & verify Lay-Flat, Auto-Level, Repair Watertight, Undo & XYZ tilt controls
     await page.click("#btn-load-demo");
     await page.waitForSelector("#view-studio.active", { timeout: 6000 });
     assert((await page.locator("#btn-lay-flat").count()) === 1, "Missing #btn-lay-flat toolbar button");
     assert((await page.locator("#btn-auto-level").count()) === 1, "Missing #btn-auto-level button");
     assert((await page.locator("#btn-repair-mesh").count()) === 1, "Missing #btn-repair-mesh button");
+    assert((await page.locator("#btn-undo-mesh").count()) === 1, "Missing #btn-undo-mesh Undo button");
     assert((await page.locator("#rot-x").count()) === 1 && (await page.locator("#btn-apply-rot").count()) === 1, "Missing XYZ tilt controls");
-    await runAxe(page, "Desktop 3D Studio Industrial v2.5 (Light)");
+    await runAxe(page, "Desktop 3D Studio Industrial v2.6 (Light)");
 
-    // Dark mode WCAG AA check
+    // Dark mode WCAG AA check (wait for 140ms CSS theme transition to settle)
     await page.click("#btn-theme");
-    await runAxe(page, "Desktop 3D Studio Industrial v2.5 (Dark)");
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
+    await page.waitForTimeout(220);
+    await runAxe(page, "Desktop 3D Studio Industrial v2.6 (Dark)");
 
     // Toggle Lay-Flat mode on/off without page errors
     await page.click("#btn-lay-flat");

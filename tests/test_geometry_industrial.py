@@ -136,11 +136,29 @@ def test_cloud_pool_pbr_priority_and_triposg() -> None:
 
     _assert("triposg" in cae.PROVIDERS, "VAST-AI/TripoSG missing from PROVIDERS")
     _assert(hasattr(cae, "get_cloud_providers_status"), "get_cloud_providers_status() missing")
-    order_single_anon = cae.resolve_provider_order("auto", n_frames=1, has_token=False)
-    _assert(order_single_anon[0] != "hi3dgen", f"Shape-only hi3dgen should NOT be #1 for single-view auto: {order_single_anon}")
-    order_mv = cae.resolve_provider_order("auto", n_frames=4, has_token=False)
-    _assert(order_mv[0] in ("hunyuan21", "hunyuan2mv", "trellis"), f"Multi-view auto should prioritize MV PBR: {order_mv}")
-    print(f"[PASS] Cloud AI pool includes TripoSG + PBR-first ordering (1v={order_single_anon}, 4v={order_mv})")
+
+    # Anonymous (no HF token): MUST prioritize low-quota battle-tested crisp models (Hi3DGen 60s / Hunyuan2mv 40s-90s)!
+    order_sv_anon = cae.resolve_provider_order("auto", n_frames=1, has_token=False)
+    _assert(order_sv_anon[0] == "hi3dgen" and order_sv_anon[1] == "hunyuan2mv", f"Anon 1-view order wrong: {order_sv_anon}")
+    order_mv_anon = cae.resolve_provider_order("auto", n_frames=4, has_token=False)
+    _assert(order_mv_anon[0] == "hunyuan2mv", f"Anon 4-view MUST try Hunyuan3D-2mv first: {order_mv_anon}")
+
+    # With HF token: prioritize heavy PBR SOTA models (TRELLIS.2 / Hunyuan3D-2.1 / Hunyuan3D-2mv)
+    order_sv_tok = cae.resolve_provider_order("auto", n_frames=1, has_token=True)
+    _assert(order_sv_tok[0] in ("trellis2", "hunyuan21"), f"Token 1-view should prioritize PBR: {order_sv_tok}")
+    order_mv_tok = cae.resolve_provider_order("auto", n_frames=4, has_token=True)
+    _assert(order_mv_tok[0] in ("hunyuan2mv", "hunyuan21", "trellis"), f"Token 4-view order wrong: {order_mv_tok}")
+
+    # Quota-aware failover: a 180s ZeroGPU rejection MUST NOT abort before trying lighter 40s/60s Spaces!
+    _assert(
+        cae._should_abort_on_quota_error("ZeroGPU quota exceeded: need 180s, 75s left", current_duration=180, remaining_durations=[40, 60]) is False,
+        "180s quota rejection should fall through to lighter 40s/60s Spaces!",
+    )
+    _assert(
+        cae._should_abort_on_quota_error("ZeroGPU quota exceeded: 0s left", current_duration=40, remaining_durations=[120, 180]) is True,
+        "40s quota rejection should fast-fail when only heavier Spaces remain!",
+    )
+    print(f"[PASS] Quota-aware HF pool verified (anon_1v={order_sv_anon[:3]}, anon_4v={order_mv_anon[:3]}, tok_1v={order_sv_tok[:3]})")
 
 
 if __name__ == "__main__":

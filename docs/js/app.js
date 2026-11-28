@@ -4,14 +4,14 @@
  * Real C++ COLMAP 4.3 + OpenMVS 2.4 Photogrammetry (Photos or 360° Phone Video),
  * AI-Segmented Metric ArUco Turntable, and 2.5D Depth Relief.
  */
-import { createTranslator } from "./i18n.js?v=2.5.0";
-import { renderQrSvg } from "./qr.js?v=2.5.0";
-import { ScanViewport } from "./engine3d.js?v=2.5.0";
-import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.5.0";
+import { createTranslator } from "./i18n.js?v=2.6.0";
+import { renderQrSvg } from "./qr.js?v=2.6.0";
+import { ScanViewport } from "./engine3d.js?v=2.6.0";
+import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.6.0";
 
 const $ = (id) => document.getElementById(id);
 
-const CLIENT_VERSION = "2.5.0";
+const CLIENT_VERSION = "2.6.0";
 const BEACON_GIST_ID = "95654b9479d12eba4218c62504ab0cdf";
 const BEACON_API_URL = `https://api.github.com/gists/${BEACON_GIST_ID}`;
 const BEACON_RAW_URL = `https://gist.githubusercontent.com/meucak/${BEACON_GIST_ID}/raw/scan3d-beacon.json`;
@@ -141,7 +141,7 @@ async function authFetch(url, opts = {}, timeoutMs = 0) {
 }
 const i18n = createTranslator(state.lang);
 
-const worker = new Worker("./js/mesh_worker.js?v=2.5.0");
+const worker = new Worker("./js/mesh_worker.js?v=2.6.0");
 let _rpcSeq = 1;
 const _rpcMap = new Map();
 worker.onmessage = (ev) => {
@@ -674,6 +674,8 @@ function updateStudioMetaUI(name, stats, engMeta) {
   $("m-faces").textContent = (stats.faces || 0).toLocaleString();
   $("m-vol").textContent = `${(stats.volume_cm3 || 0).toFixed(1)} cm³`;
   $("m-pla").textContent = `~${(stats.est_pla_grams || 0).toFixed(1)} g`;
+  const undoBtn = $("btn-undo-mesh");
+  if (undoBtn) undoBtn.disabled = !(state.currentMeta && state.currentMeta.can_undo);
 }
 
 async function downloadServerExport(scanId, fmt, safeName) {
@@ -1423,6 +1425,9 @@ function bindEvents() {
   }
   if ($("btn-repair-mesh")) {
     $("btn-repair-mesh").addEventListener("click", () => handleServerEdit({ action: "repair_watertight" }));
+  }
+  if ($("btn-undo-mesh")) {
+    $("btn-undo-mesh").addEventListener("click", () => handleServerEdit({ action: "undo" }));
   }
   if ($("btn-apply-rot")) {
     $("btn-apply-rot").addEventListener("click", () => {

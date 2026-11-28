@@ -90,7 +90,7 @@ def _save_unlocked(data: Dict[str, Any]) -> None:
     _cache["mtime"] = AUTH_PATH.stat().st_mtime
 
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 
 # --- Zero-dependency ISO/IEC 18004 QR Code Generator (Byte Mode, ECC Level L, Versions 1..10) ---
 _GF_EXP = [0] * 512

@@ -90,6 +90,42 @@ def _is_zerogpu_quota_error(msg: str) -> bool:
     )
 
 
+PROVIDER_MIN_DURATION = {
+    "hunyuan2mv": 40,
+    "hi3dgen": 60,
+    "hunyuan2": 60,
+    "hunyuan21": 60,
+    "trellis": 120,
+    "trellis2": 120,
+    "triposg": 180,
+}
+
+
+def _should_abort_on_quota_error(
+    msg: str,
+    current_duration: int,
+    remaining_durations: List[int],
+) -> bool:
+    """
+    Quota-aware ZeroGPU failover decision:
+    If a heavy 180s Space fails due to quota, DO NOT abort if a lighter 40s/60s Space
+    (like Hunyuan3D-2mv or Hi3DGen) is still queued behind it — unless remaining quota is explicitly 0s!
+    """
+    low = str(msg or "").lower()
+    explicit_zero = (
+        "0s left" in low
+        or "0 seconds left" in low
+        or "0s remaining" in low
+        or "authenticate with a hugging face token" in low
+    )
+    if not remaining_durations:
+        return True
+    lighter_available = min(remaining_durations) < current_duration
+    if lighter_available and not explicit_zero:
+        return False
+    return True
+
+
 def _extract_filepath(item) -> Optional[str]:
     """Normalize Gradio return payload (str | dict{'path'|'value'|'url'}) to local file path."""
     if item is None:
@@ -173,10 +209,9 @@ def _run_hunyuan_2mv(img_paths: List[str], hf_token: Optional[str], quality: str
         mesh_path = _extract_filepath(res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else None) or _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
         textured = True
     except Exception as exc:
-        if _is_zerogpu_quota_error(str(exc)):
-            raise
+        # /generation_all reserves 90s GPU; if 90s quota/runtime fails, ALWAYS try 40s /shape_generation!
         tex_err = str(exc).replace("\n", " ")[:140]
-        report(56, "Hunyuan3D-2mv PBR adımı yanıt vermedi — şekil + yerel renk projeksiyonuna geçiliyor...")
+        report(56, "Hunyuan3D-2mv 90sn PBR adımı atlandı — 40sn keskin 4-açı geometri deneniyor...")
         res = client.predict(**kwargs, api_name="/shape_generation")
         mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
         textured = False
@@ -196,13 +231,13 @@ def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str,
     steps = 15 if quality == "fast" else (25 if quality == "balanced" else 35)
     octree = 192 if quality == "fast" else (256 if quality == "balanced" else 320)
 
-    n_views = min(len(img_paths), 4)
+    # Hunyuan3D-2.1 Space runs with MV_MODE=False (single-image input required on `image`, never `image=None`!)
     kwargs = {
-        "image": handle_file(img_paths[0]) if n_views == 1 else None,
-        "mv_image_front": handle_file(img_paths[0]) if n_views > 1 else None,
-        "mv_image_back": handle_file(img_paths[1]) if n_views > 1 else None,
-        "mv_image_left": handle_file(img_paths[2]) if n_views > 2 else None,
-        "mv_image_right": handle_file(img_paths[3]) if n_views > 3 else None,
+        "image": handle_file(img_paths[0]),
+        "mv_image_front": None,
+        "mv_image_back": None,
+        "mv_image_left": None,
+        "mv_image_right": None,
         "steps": steps,
         "guidance_scale": 5.0,
         "seed": 1234,
@@ -211,23 +246,22 @@ def _run_hunyuan_21(img_paths: List[str], hf_token: Optional[str], quality: str,
         "num_chunks": 8000,
         "randomize_seed": False,
     }
-    report(48, f"Hunyuan3D-2.1 PBR dokulu 3D model sentezleniyor ({n_views} açı)...")
+    report(48, "Hunyuan3D-2.1 PBR dokulu 3D model sentezleniyor...")
     textured = True
     tex_err = None
     try:
         res = client.predict(**kwargs, api_name="/generation_all")
         mesh_path = _extract_filepath(res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else None) or _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
     except Exception as exc:
-        if _is_zerogpu_quota_error(str(exc)):
-            raise
+        # /generation_all reserves 180s GPU; always try 60s /shape_generation before giving up!
         tex_err = str(exc).replace("\n", " ")[:140]
         textured = False
-        report(56, "Hunyuan3D-2.1 PBR adımı atlandı — şekil + yerel renk projeksiyonuna geçiliyor...")
+        report(56, "Hunyuan3D-2.1 180sn PBR atlandı — 60sn geometri deneniyor...")
         res = client.predict(**kwargs, api_name="/shape_generation")
         mesh_path = _extract_filepath(res[0] if isinstance(res, (list, tuple)) else res)
     if not mesh_path:
         raise RuntimeError("Hunyuan3D-2.1 mesh dosyası döndürmedi.")
-    meta = {"provider": "tencent/Hunyuan3D-2.1", "multiview": n_views > 1, "views": n_views, "textured": textured}
+    meta = {"provider": "tencent/Hunyuan3D-2.1", "multiview": False, "views": 1, "textured": textured}
     if tex_err:
         meta["texture_fallback_reason"] = tex_err
     return mesh_path, meta
@@ -389,9 +423,19 @@ PROVIDERS = {
 
 
 def resolve_provider_order(provider: str, n_frames: int, has_token: bool) -> List[str]:
-    """Always prioritize PBR-textured SOTA models ahead of shape-only Hi3DGen."""
-    mv_default = ["hunyuan21", "hunyuan2mv", "trellis", "triposg", "hi3dgen"]
-    sv_default = ["trellis2", "hunyuan21", "triposg", "trellis", "hunyuan2mv", "hi3dgen"]
+    """
+    Quota-aware SOTA provider selection:
+      - Anonymous (no HF token): lead with battle-tested low-duration crisp models (Hunyuan3D-2mv 40s/90s, Hi3DGen 60s)
+        so we never burn/fail immediately on 180s/240s Spaces and drop to 1-view local CPU!
+      - With free HF Token: lead with 2K PBR SOTA giants (TRELLIS.2, Hunyuan3D-2mv, Hunyuan3D-2.1, TripoSG).
+    """
+    if has_token:
+        mv_default = ["hunyuan2mv", "trellis", "hunyuan21", "triposg", "hi3dgen"]
+        sv_default = ["trellis2", "hunyuan21", "triposg", "hunyuan2mv", "trellis", "hi3dgen"]
+    else:
+        mv_default = ["hunyuan2mv", "hi3dgen", "trellis", "hunyuan21", "triposg"]
+        sv_default = ["hi3dgen", "hunyuan2mv", "trellis", "trellis2", "hunyuan21", "triposg"]
+
     backups = mv_default if n_frames > 1 else sv_default
     if provider in PROVIDERS:
         order = [provider]
@@ -411,8 +455,8 @@ def run_cloud_ai_3d(
     precleaned_rgbs: Optional[List[np.ndarray]] = None,
 ) -> Tuple[bytes, str, Dict]:
     """
-    Run SOTA GPU Image-to-3D / Multi-View-to-3D with automatic multi-space failover.
-    Short-circuits immediately when anonymous ZeroGPU quota is 0s to avoid wasting 30s probing identical Spaces.
+    Run SOTA GPU Image-to-3D / Multi-View-to-3D with quota-aware multi-space failover.
+    If a heavy 180s Space rejects on quota, continues to lighter 40s/60s Spaces before falling back to local CPU!
     """
     def report(pct: int, msg: str) -> None:
         if progress_cb:
@@ -436,7 +480,7 @@ def run_cloud_ai_3d(
         order = resolve_provider_order(provider, n_frames=len(img_paths), has_token=bool(token))
 
         errors: List[str] = []
-        for prov_key in order:
+        for idx, prov_key in enumerate(order):
             t0 = time.perf_counter()
             try:
                 mesh_path, p_meta = PROVIDERS[prov_key](img_paths, token, quality, report)
@@ -448,15 +492,17 @@ def run_cloud_ai_3d(
             except Exception as exc:
                 msg = str(exc).replace("\n", " ")[:180]
                 errors.append(f"{prov_key}: {msg}")
-                # All HF ZeroGPU Spaces share the same IP/account quota -> fast-fail cleanly without stalling!
                 if _is_zerogpu_quota_error(msg):
-                    if not token:
+                    cur_dur = PROVIDER_MIN_DURATION.get(prov_key, 120)
+                    rem_durs = [PROVIDER_MIN_DURATION.get(k, 120) for k in order[idx + 1 :]]
+                    if _should_abort_on_quota_error(msg, cur_dur, rem_durs):
+                        if not token:
+                            raise RuntimeError(
+                                "HuggingFace ZeroGPU anonim kotası doldu — 4-açı bulut GPU ve PBR doku için Ayarlar'dan ücretsiz HF Token ekleyin."
+                            )
                         raise RuntimeError(
-                            "HuggingFace ZeroGPU anonim kotası (0 sn) dolu — 4-açı bulut GPU (Hunyuan3D / TRELLIS.2) için Ayarlar'dan ücretsiz HF Token ekleyin."
+                            "HuggingFace ZeroGPU günlük kotanız doldu — Yerel TripoSR yedeği kullanılıyor."
                         )
-                    raise RuntimeError(
-                        "HuggingFace ZeroGPU günlük kotanız doldu — Yerel TripoSR yedeği kullanılıyor."
-                    )
                 report(16, f"{prov_key} atlandı, sonraki GPU motora geçiliyor...")
 
         raise RuntimeError("Bulut GPU motorları yanıt vermedi: " + " | ".join(errors[:3]))
