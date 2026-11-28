@@ -82,7 +82,7 @@ from .engines.turntable_engine import (
     reconstruct_turntable,
 )
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "/app/docs"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SCANS_DIR = DATA_DIR / "scans"
@@ -778,10 +778,25 @@ def _run_reconstruction_job(
                     effective_target_mm = float(np.median(est_samples))
                 scale_meta = best_det.to_dict(est_object_mm=effective_target_mm if est_samples else None)
 
-        # Prepare glossy-desk-cleaned isolated views for AI 3D & local color projection
+        # Resolve dual-profile AI3D selection cleanly:
+        #   - 'color_local': exact BRIA RMBG-1.4 (1024px) + Local Kasa TripoSR colored watertight pipeline (unlimited, zero cloud wait)
+        #   - 'hq_geometry': exact crisp colorless geometry champions (4-view Hunyuan3D-2mv / 1-view Hi3DGen, zero smeared color projection)
+        #   - 'custom': user-chosen individual engine from Advanced Settings
+        ai_provider = str(params.get("ai_provider") or "auto").strip()
+        raw_profile = str(params.get("scan_profile") or "").strip().lower()
+        if raw_profile in ("color_local", "hq_geometry", "custom"):
+            effective_profile = raw_profile
+        elif ai_provider == "local_triposr":
+            effective_profile = "color_local"
+        elif ai_provider == "hq_geometry":
+            effective_profile = "hq_geometry"
+        else:
+            effective_profile = "custom"
+
+        # Prepare glossy-desk-cleaned isolated views ONLY for cloud AI3D (TripoSR runs BRIA RMBG-1.4 natively on best frame)
         isolated_views: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
         precleaned_cloud_rgbs: Optional[List[np.ndarray]] = None
-        if mode == "ai3d" and decoded:
+        if mode == "ai3d" and decoded and effective_profile != "color_local":
             seg_q = "hq" if clean_bg_on else "fast"
             need_preclean = clean_bg_on or any(m is not None for m in ref_excl_masks)
             if need_preclean:
@@ -812,10 +827,9 @@ def _run_reconstruction_job(
                         isolated_views.append((work_rgb, None))
 
         if mode == "ai3d":
-            ai_provider = params.get("ai_provider", "auto")
             hf_tok = _get_hf_token(params.get("hf_token"))
 
-            if ai_provider == "local_triposr":
+            if effective_profile == "color_local" or ai_provider == "local_triposr":
                 mesh = LocalTripoSREngine.get_instance().reconstruct(
                     decoded,
                     quality=params["quality"],
@@ -825,17 +839,20 @@ def _run_reconstruction_job(
                     exclude_mask=ref_excl_masks[0] if ref_excl_masks else None,
                     suppress_glare=clean_bg_on,
                 )
+                mesh.metadata["scan_profile"] = "color_local"
+                mesh.metadata["frames_submitted"] = len(decoded)
             else:
+                cloud_prov = "hq_geometry" if effective_profile == "hq_geometry" else ai_provider
                 try:
                     raw_mesh, ext, p_meta = run_cloud_ai_3d(
                         decoded,
-                        provider=ai_provider,
+                        provider=cloud_prov,
                         quality=params["quality"],
                         hf_token=hf_tok,
                         progress_cb=update,
                         precleaned_rgbs=precleaned_cloud_rgbs,
                     )
-                    update(84, f"{p_meta['provider']} 3D ağı işleniyor, doku ve su geçirmezlik onarılıyor...")
+                    update(84, f"{p_meta['provider']} 3D ağı işleniyor...")
                     tmp_f = Path(tempfile.mkdtemp(prefix="scan3d_imp_"))
                     try:
                         mpath = tmp_f / f"cloud_out{ext}"
@@ -849,14 +866,18 @@ def _run_reconstruction_job(
                             keep_main_component=True,
                             close_holes=True,
                         )
-                        mesh.metadata = {"engine": "cloud_sota_ai3d", **p_meta}
+                        mesh.metadata = {
+                            "engine": "cloud_sota_ai3d",
+                            "scan_profile": effective_profile,
+                            **p_meta,
+                        }
                     finally:
                         shutil.rmtree(tmp_f, ignore_errors=True)
                 except Exception as cloud_err:
                     # Seamless automatic fallback to 100% LOCAL TripoSR CPU — NEVER fails on ZeroGPU quota!
                     if LocalTripoSREngine.get_instance().available:
                         reason_short = str(cloud_err)[:220]
-                        update(18, "Bulut GPU kotası/erişimi yok — Yerel Kasa TripoSR 360° AI motoruna geçiliyor...")
+                        update(18, "Bulut GPU kotası/erişimi yok — Yerel Kasa TripoSR 360° AI motoruna geçiliyor (~2-3 dk)...")
                         mesh = LocalTripoSREngine.get_instance().reconstruct(
                             decoded,
                             quality=params["quality"],
@@ -866,6 +887,8 @@ def _run_reconstruction_job(
                             exclude_mask=ref_excl_masks[0] if ref_excl_masks else None,
                             suppress_glare=clean_bg_on,
                         )
+                        mesh.metadata["scan_profile"] = effective_profile
+                        mesh.metadata["fallback_from"] = effective_profile
                         mesh.metadata["frames_submitted"] = len(decoded)
                         mesh.metadata["cloud_fallback_reason"] = reason_short
                     else:
@@ -910,6 +933,11 @@ def _run_reconstruction_job(
 
         # Safe Post-Processing ("Do No Harm"): preserve crisp geometry & original PBR GLB!
         has_cloud_pbr = bool(orig_glb_bytes and mesh.metadata.get("textured") is True)
+        is_hq_geom_pure = bool(
+            mode == "ai3d"
+            and effective_profile == "hq_geometry"
+            and mesh.metadata.get("engine") == "cloud_sota_ai3d"
+        )
 
         if auto_level_on and mode in ("ai3d", "photogrammetry", "orbit"):
             update(92, "Endüstriyel eksen & taban doğrultma (Auto-Level) uygulanıyor...")
@@ -919,9 +947,15 @@ def _run_reconstruction_job(
                 if not has_cloud_pbr:
                     orig_glb_bytes = None
 
-        if mode == "ai3d" and decoded and mesh_colors_are_flat(mesh):
+        # Only run heuristic view-color projection when explicitly opted-in — NEVER smear onto crisp 'hq_geometry' models!
+        if (
+            mode == "ai3d"
+            and bool(params.get("color_projection", False))
+            and not is_hq_geom_pure
+            and decoded
+            and mesh_colors_are_flat(mesh)
+        ):
             update(95, "Temiz maskeli çoklu açı renk projeksiyonu uygulanıyor...")
-            # Always isolate object with RMBG before color projection so desk/laptop colors NEVER bleed onto the mesh!
             proj_views = list(isolated_views)
             if not proj_views:
                 for fr in decoded[:4]:
@@ -934,8 +968,8 @@ def _run_reconstruction_job(
             mesh.metadata["color_projected"] = True
             orig_glb_bytes = None
 
-        # Never clobber a textured cloud PBR GLB automatically; light non-manifold fix runs only on untextured meshes
-        if mode in ("ai3d", "photogrammetry", "orbit") and not has_cloud_pbr:
+        # Preserve crisp cloud PBR GLBs & pure 'hq_geometry' GLBs untouched (Studio Repair button remains available anytime)
+        if mode in ("ai3d", "photogrammetry", "orbit") and not has_cloud_pbr and not is_hq_geom_pure:
             st_pre = analyze_mesh(mesh)
             if not st_pre["watertight"] or st_pre["non_manifold_edges"] > 0:
                 update(97, "Non-manifold kenarlar ve açık yüzeyler onarılıyor...")
@@ -983,6 +1017,7 @@ async def api_create_scan(
     video: Optional[UploadFile] = File(default=None),
     bg_file: Optional[UploadFile] = File(default=None),
     mode: str = Form(default="ai3d"),
+    scan_profile: str = Form(default=""),
     ai_provider: str = Form(default="auto"),
     hf_token: str = Form(default=""),
     name: str = Form(default=""),
@@ -998,6 +1033,7 @@ async def api_create_scan(
     scale_ref: str = Form(default="none"),
     auto_level: int = Form(default=0),
     clean_bg: int = Form(default=0),
+    color_projection: int = Form(default=0),
     angles_json: str = Form(default="[]"),
 ) -> JSONResponse:
     if mode not in ("ai3d", "photogrammetry", "orbit", "turntable", "relief", "instant"):
@@ -1047,6 +1083,7 @@ async def api_create_scan(
     display_name = name.strip()[:60] if name.strip() else f"Tarama {datetime.now().strftime('%H:%M:%S')}"
 
     params = {
+        "scan_profile": scan_profile.strip().lower(),
         "ai_provider": ai_provider,
         "hf_token": hf_token.strip() or None,
         "quality": quality,
@@ -1061,6 +1098,7 @@ async def api_create_scan(
         "scale_ref": scale_ref if scale_ref in ("none", "auto", "coin_1tl", "credit_card") else "none",
         "auto_level": bool(auto_level),
         "clean_bg": bool(clean_bg),
+        "color_projection": bool(color_projection),
     }
 
     with _jobs_lock:

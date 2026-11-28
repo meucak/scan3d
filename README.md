@@ -1,10 +1,12 @@
-# Scan3D v2.6 — Industrial AI 3D, Metric 1 TL / Credit Card Scaling & COLMAP+OpenMVS Studio
+# Scan3D v2.7 — Dual-Profile AI 3D (Renkli Kasa & Yüksek Detay Geometri), Metric Scaling & COLMAP+OpenMVS Studio
 
 Telefon kameranızdan gerçek, **tam 360°**, **su geçirmez (watertight)** ve 3D baskıya hazır 3D taramalar üreten; **Binary STL**, renkli **ISO 3MF**, **OBJ**, **PLY** ve **PBR Dokulu GLB** çıktıları veren açık kaynak endüstriyel 3D tarayıcı stüdyosu.
 
-## Endüstriyel Metroloji, Kota-Bilinçli HF GPU & Güvenli Varsayılanlar (v2.6)
-- **ZeroGPU Süre-Bilinçli Bulut Havuzu & PBR Koruma:** Anonim (tokensız) modda düşük süreli en keskin motorlar (`Hunyuan3D-2mv` 40s/90s çoklu açı, `Hi3DGen` 60s tek açı) 1. sıradadır; 180s isteyen bir Space kota reddi verirse hemen yerel CPU'ya düşmeden daha hafif Space'leri dener. Ücretsiz HF Token ile `TRELLIS.2` / `Hunyuan3D-2.1` (düzeltilmiş tek-görüntü şeması) / `TripoSG` 2K PBR dokulu GLB korunur; renksiz gelen ağlara yalnızca RMBG-1.4 maskeli temiz ön-plan renk projeksiyonu yapılır.
-- **Opsiyonel 1 TL (`26.15 mm`) & ISO Kredi Kartı (`85.60 × 53.98 mm`) Ölçekleme:** Kart/para koymadan standart modda sıfır yanlış tetiklemeyle çalışır (`scale_ref=none` varsayılan). Yanına 1 TL veya kredi kartı koyup seçtiğinizde elips/homografi ile gerçek mm ölçüp referansı sahneden temizler.
+## Çift Profil AI 3D, Canlı İlerleme & Endüstriyel Metroloji (v2.7)
+- **Tek Dokunuşlu Çift Profil Seçici (`color_local` & `hq_geometry`):**
+  1. **Renkli Model (`BRIA RMBG-1.4 1024px` + Yerel Kasa `TripoSR`):** Tam renkli, su geçirmez (watertight/manifold), kotasız/sınırsız yerel Kasa CPU motoru; canlı saniye sayaçlı ilerleme akışıyla donma hissi olmadan çalışır.
+  2. **Yüksek Detay Model (Renksiz • `Hunyuan3D-2mv` 4-Açı / `Hi3DGen` 1-Açı):** ~95K yüzeyli saf keskin geometri ve kayıpsız `.GLB` koruma (üzerine zorla renk projeksiyonu yapmaz).
+- **Katlanabilir Gelişmiş Ayarlar & Güvenli Varsayılanlar:** Tekil HF GPU motor seçimi (`Hunyuan3D-2.1`, `TRELLIS.2`, `TripoSG`, `TRELLIS`), opsiyonel **1 TL (`26.15 mm`) & Kredi Kartı (`85.60 × 53.98 mm`)** ölçekleme (`scale_ref=none` varsayılan), `Otomatik Doğrult` ve `Parlak Zemin Ön-Temizle` (hepsi opt-in).
 - **3D Stüdyo Geometri Araçları & 1-Tık Geri Al (Undo):** `Otomatik Doğrult`, `Yüzeye Oturt (Lay-Flat)`, `±0.5° X/Y/Z Döndür`, `Su Geçirmez Onar` ve her geometri düzenlemesi öncesi otomatik `mesh_prev.npz` yedeğiyle **Geri Al (Undo)**.
 - **Kasa Anahtarlı Cihaz Yetkilendirme + Terminal QR (Zero-Trust):** Tüm `/api/*` uçları kilitlidir (`401`). `scan3d key [etiket]` komutu 120-bit uzun `SC3D-...` anahtarı + ISO/IEC 18004 **Terminal QR kodu** üretir; kilitliyken ana ekranda kalıcı üst şerit ve Ayarlar'da doğrudan anahtar kutusu her zaman görünürdür; `Cache-Control: no-cache`, sürüm etiketli assetler ve döngü korumalı SW tazeleme eski PWA önbellek tuzağını engeller.
 - **Otomatik Canlı Keşif (Live Gist Beacon):** Telefonunuzdan `https://meucak.github.io/scan3d/` adresini açtığınızda uygulama, Kasa'nın güncel HTTPS tünel adresini otomatik bulur, eski/ölü önbellekli adresleri kendi kendine onarır ve anında bağlanır.

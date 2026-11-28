@@ -149,6 +149,12 @@ def test_cloud_pool_pbr_priority_and_triposg() -> None:
     order_mv_tok = cae.resolve_provider_order("auto", n_frames=4, has_token=True)
     _assert(order_mv_tok[0] in ("hunyuan2mv", "hunyuan21", "trellis"), f"Token 4-view order wrong: {order_mv_tok}")
 
+    # Dual-profile 'hq_geometry' MUST strictly pick exact morning crisp geometry champions (Hunyuan3D-2mv / Hi3DGen)
+    order_hq_mv = cae.resolve_provider_order("hq_geometry", n_frames=4, has_token=False)
+    _assert(order_hq_mv == ["hunyuan2mv", "hi3dgen"], f"hq_geometry 4-view wrong: {order_hq_mv}")
+    order_hq_sv = cae.resolve_provider_order("hq_geometry", n_frames=1, has_token=True)
+    _assert(order_hq_sv == ["hi3dgen", "hunyuan2mv"], f"hq_geometry 1-view wrong: {order_hq_sv}")
+
     # Quota-aware failover: a 180s ZeroGPU rejection MUST NOT abort before trying lighter 40s/60s Spaces!
     _assert(
         cae._should_abort_on_quota_error("ZeroGPU quota exceeded: need 180s, 75s left", current_duration=180, remaining_durations=[40, 60]) is False,

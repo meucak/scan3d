@@ -425,10 +425,14 @@ PROVIDERS = {
 def resolve_provider_order(provider: str, n_frames: int, has_token: bool) -> List[str]:
     """
     Quota-aware SOTA provider selection:
-      - Anonymous (no HF token): lead with battle-tested low-duration crisp models (Hunyuan3D-2mv 40s/90s, Hi3DGen 60s)
+      - 'hq_geometry': exact crisp colorless geometry champions (4-view Hunyuan3D-2mv / 1-view Hi3DGen).
+      - Anonymous 'auto' (no HF token): lead with battle-tested low-duration crisp models (Hunyuan3D-2mv 40s/90s, Hi3DGen 60s)
         so we never burn/fail immediately on 180s/240s Spaces and drop to 1-view local CPU!
-      - With free HF Token: lead with 2K PBR SOTA giants (TRELLIS.2, Hunyuan3D-2mv, Hunyuan3D-2.1, TripoSG).
+      - With free HF Token 'auto': lead with 2K PBR SOTA giants (TRELLIS.2, Hunyuan3D-2mv, Hunyuan3D-2.1, TripoSG).
     """
+    if provider == "hq_geometry":
+        return ["hunyuan2mv", "hi3dgen"] if n_frames > 1 else ["hi3dgen", "hunyuan2mv"]
+
     if has_token:
         mv_default = ["hunyuan2mv", "trellis", "hunyuan21", "triposg", "hi3dgen"]
         sv_default = ["trellis2", "hunyuan21", "triposg", "hunyuan2mv", "trellis", "hi3dgen"]

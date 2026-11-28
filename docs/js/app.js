@@ -4,14 +4,14 @@
  * Real C++ COLMAP 4.3 + OpenMVS 2.4 Photogrammetry (Photos or 360° Phone Video),
  * AI-Segmented Metric ArUco Turntable, and 2.5D Depth Relief.
  */
-import { createTranslator } from "./i18n.js?v=2.6.0";
-import { renderQrSvg } from "./qr.js?v=2.6.0";
-import { ScanViewport } from "./engine3d.js?v=2.6.0";
-import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.6.0";
+import { createTranslator } from "./i18n.js?v=2.7.0";
+import { renderQrSvg } from "./qr.js?v=2.7.0";
+import { ScanViewport } from "./engine3d.js?v=2.7.0";
+import { CameraCaptureEngine, normalizeImageFile } from "./camera.js?v=2.7.0";
 
 const $ = (id) => document.getElementById(id);
 
-const CLIENT_VERSION = "2.6.0";
+const CLIENT_VERSION = "2.7.0";
 const BEACON_GIST_ID = "95654b9479d12eba4218c62504ab0cdf";
 const BEACON_API_URL = `https://api.github.com/gists/${BEACON_GIST_ID}`;
 const BEACON_RAW_URL = `https://gist.githubusercontent.com/meucak/${BEACON_GIST_ID}/raw/scan3d-beacon.json`;
@@ -87,6 +87,7 @@ function guessDeviceName() {
 const state = {
   view: "scan",
   mode: "ai3d",          // ai3d | photogrammetry | turntable | relief
+  aiProfile: localStorage.getItem("scan3d_ai_profile") || "color_local", // color_local | hq_geometry | custom
   theme: localStorage.getItem("scan3d_theme") || "light",
   lang: localStorage.getItem("scan3d_lang") || "tr",
   apiBase: resolveInitialApiBase(),
@@ -141,7 +142,7 @@ async function authFetch(url, opts = {}, timeoutMs = 0) {
 }
 const i18n = createTranslator(state.lang);
 
-const worker = new Worker("./js/mesh_worker.js?v=2.6.0");
+const worker = new Worker("./js/mesh_worker.js?v=2.7.0");
 let _rpcSeq = 1;
 const _rpcMap = new Map();
 worker.onmessage = (ev) => {
@@ -275,6 +276,34 @@ function switchView(name) {
   }
 }
 
+function applyAiProfile(profile, { syncSelect = true } = {}) {
+  const valid = ["color_local", "hq_geometry", "custom"].includes(profile) ? profile : "color_local";
+  state.aiProfile = valid;
+  if (valid !== "custom") {
+    localStorage.setItem("scan3d_ai_profile", valid);
+  }
+  document.querySelectorAll(".profile-card").forEach((card) => {
+    const on = card.getAttribute("data-profile") === valid;
+    card.classList.toggle("active", on);
+    card.setAttribute("aria-checked", String(on));
+  });
+  const sel = $("opt-ai-provider");
+  if (sel && syncSelect) {
+    if (valid === "color_local") sel.value = "local_triposr";
+    else if (valid === "hq_geometry") sel.value = "hq_geometry";
+  }
+  const noteEl = $("profile-status-text");
+  if (noteEl) {
+    if (valid === "color_local") noteEl.textContent = i18n.t("profileColorNote");
+    else if (valid === "hq_geometry") noteEl.textContent = i18n.t("profileHqNote");
+    else noteEl.textContent = i18n.t("profileCustomNote");
+  }
+  const cloudEl = $("cloud-pool-status");
+  if (cloudEl) {
+    cloudEl.hidden = valid === "color_local";
+  }
+}
+
 function updateModeUI() {
   const hints = {
     ai3d: "modeAi3dHint",
@@ -284,6 +313,8 @@ function updateModeUI() {
   };
   $("mode-hint").textContent = i18n.t(hints[state.mode]);
   $("ai3d-only-fields").hidden = state.mode !== "ai3d";
+  const aiProvField = $("field-ai-provider");
+  if (aiProvField) aiProvField.hidden = state.mode !== "ai3d";
   $("mvs-only-fields").hidden = state.mode !== "photogrammetry";
   $("turntable-only-fields").hidden = state.mode !== "turntable";
   $("relief-only-fields").hidden = state.mode !== "relief";
@@ -294,6 +325,7 @@ function updateModeUI() {
   $("btn-video-pick").hidden = state.mode !== "photogrammetry";
   $("strip-video-btn").hidden = state.mode !== "photogrammetry";
   $("btn-auto-cap").hidden = state.mode === "relief";
+  applyAiProfile(state.aiProfile, { syncSelect: state.aiProfile !== "custom" });
   updateCoverageRing(null, camera.capturedSectors);
   renderFilmstrip();
 }
@@ -512,6 +544,7 @@ async function runServerReconstruction() {
       fd.append("bg_file", state.bgMatFile, "bg_mat.jpg");
     }
     fd.append("mode", state.mode);
+    fd.append("scan_profile", state.aiProfile || "color_local");
     fd.append("ai_provider", $("opt-ai-provider").value);
     fd.append("name", $("scan-name").value.trim());
     fd.append("quality", $("opt-quality").value);
@@ -619,6 +652,10 @@ function updateStudioMetaUI(name, stats, engMeta) {
   } else if (engMeta && engMeta.engine === "local_triposr_cpu" && engMeta.cloud_fallback_reason) {
     const sub = engMeta.frames_submitted || 1;
     engLabel = sub > 1 ? `TripoSR Yedek (1/${sub} foto)` : "TripoSR (Yerel Yedek)";
+  } else if (engMeta && engMeta.engine === "local_triposr_cpu") {
+    engLabel = "🎨 Renkli • TripoSR (Kasa)";
+  } else if (engMeta && engMeta.scan_profile === "hq_geometry" && engMeta.provider) {
+    engLabel = `💎 Yüksek Detay • ${engMeta.provider.split("/").pop()}${engMeta.views > 1 ? ` (${engMeta.views} açı)` : ""}`;
   } else if (engMeta && engMeta.provider && engMeta.views > 1) {
     engLabel = `${engMeta.provider} (${engMeta.views} açı)`;
   }
@@ -787,7 +824,13 @@ async function refreshVault() {
       const card = document.createElement("article");
       card.className = "vault-card";
       const [w, d, h] = (sc.stats && sc.stats.bbox_mm) || [0, 0, 0];
-      const engName = (sc.engine_meta && (sc.engine_meta.provider || sc.engine_meta.model || sc.engine_meta.engine)) || sc.mode;
+      const em = sc.engine_meta || {};
+      let engName = (em.provider || em.model || em.engine) || sc.mode;
+      if (em.engine === "local_triposr_cpu" && !em.cloud_fallback_reason) {
+        engName = "🎨 Renkli • TripoSR (Kasa)";
+      } else if (em.provider && /Hunyuan3D-2mv|Hi3DGen/i.test(em.provider) && em.textured !== true) {
+        engName = `💎 Yüksek Detay • ${em.provider.split("/").pop()}`;
+      }
       const safeName = (sc.name || sc.id).replace(/[^a-zA-Z0-9._-]+/g, "_");
       card.innerHTML = `
         <div class="vault-thumb">
@@ -1285,6 +1328,33 @@ function bindEvents() {
       updateModeUI();
     });
   });
+
+  document.querySelectorAll(".profile-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      applyAiProfile(card.getAttribute("data-profile"), { syncSelect: true });
+    });
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const cards = Array.from(document.querySelectorAll(".profile-card"));
+        const next = cards[(cards.indexOf(card) + 1) % cards.length];
+        if (next) {
+          next.focus();
+          applyAiProfile(next.getAttribute("data-profile"), { syncSelect: true });
+        }
+      }
+    });
+  });
+
+  const aiProvSel = $("opt-ai-provider");
+  if (aiProvSel) {
+    aiProvSel.addEventListener("change", () => {
+      const v = aiProvSel.value;
+      if (v === "local_triposr") applyAiProfile("color_local", { syncSelect: false });
+      else if (v === "hq_geometry") applyAiProfile("hq_geometry", { syncSelect: false });
+      else applyAiProfile("custom", { syncSelect: false });
+    });
+  }
 
   $("btn-theme").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
   $("btn-lang").addEventListener("click", () => {

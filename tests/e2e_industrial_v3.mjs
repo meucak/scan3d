@@ -75,7 +75,20 @@ async function main() {
     await page.goto(LOCAL_API, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#backend-pill.online", { timeout: 12000 });
 
-    // 2. Verify SAFE defaults (works cleanly WITHOUT credit card / coin, no false laptop-screen scaling!)
+    // 2. Verify Dual-Profile AI3D selector (#profile-color-local & #profile-hq-geometry) + persistence + SAFE opt-in defaults
+    await page.waitForSelector("#profile-color-local.active", { timeout: 5000 });
+    assert((await page.getAttribute("#profile-color-local", "aria-checked")) === "true", "Default profile should be color_local");
+    assert((await page.$eval("#opt-ai-provider", (el) => el.value)) === "local_triposr", "color_local should sync select to local_triposr");
+    await runAxe(page, "Desktop Scan View Dual-Profile v2.7 (Light)");
+
+    // Switch to High-Detail Colorless Geometry profile & verify sync + localStorage persistence
+    await page.click("#profile-hq-geometry");
+    assert((await page.getAttribute("#profile-hq-geometry", "aria-checked")) === "true", "hq_geometry radio failed to activate");
+    assert((await page.$eval("#opt-ai-provider", (el) => el.value)) === "hq_geometry", "hq_geometry should sync select to hq_geometry");
+    assert((await page.evaluate(() => localStorage.getItem("scan3d_ai_profile"))) === "hq_geometry", "hq_geometry did not persist to localStorage");
+
+    // Expand Advanced Settings and verify safe opt-in defaults + WCAG AA contrast in both Light & Dark
+    await page.click("#ai-advanced-details > summary");
     const scaleOpts = await page.$$eval("#opt-scale-ref option", (els) => els.map((e) => e.value));
     assert(scaleOpts.includes("coin_1tl") && scaleOpts.includes("credit_card") && scaleOpts.includes("auto") && scaleOpts.includes("none"), `Missing scale ref options: ${scaleOpts}`);
     const defaultScale = await page.$eval("#opt-scale-ref", (el) => el.value);
@@ -83,8 +96,17 @@ async function main() {
     assert((await page.isChecked("#opt-auto-level")) === false, "Default #opt-auto-level MUST be unchecked (opt-in)");
     assert((await page.isChecked("#opt-clean-bg")) === false, "Default #opt-clean-bg MUST be unchecked (opt-in)");
     const aiOpts = await page.$$eval("#opt-ai-provider option", (els) => els.map((e) => e.value));
-    assert(aiOpts.includes("triposg"), `Missing triposg in #opt-ai-provider: ${aiOpts}`);
-    await runAxe(page, "Desktop Scan View Industrial v2.6 (Light)");
+    assert(aiOpts.includes("triposg") && aiOpts.includes("hq_geometry") && aiOpts.includes("local_triposr"), `Missing options in #opt-ai-provider: ${aiOpts}`);
+    await runAxe(page, "Desktop Scan View Advanced Open v2.7 (Light)");
+
+    // Dark theme check on Scan View with Dual-Profile cards & Advanced open
+    await page.click("#btn-theme");
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
+    await page.waitForTimeout(220);
+    await runAxe(page, "Desktop Scan View Dual-Profile v2.7 (Dark)");
+    await page.click("#btn-theme");
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
+    await page.waitForTimeout(220);
 
     // 3. Switch to 3D Studio with demo model & verify Lay-Flat, Auto-Level, Repair Watertight, Undo & XYZ tilt controls
     await page.click("#btn-load-demo");

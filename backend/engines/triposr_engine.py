@@ -153,22 +153,48 @@ class LocalTripoSREngine:
 
         mc_res = {"fast": 128, "balanced": 168, "high": 224}.get(quality, 168)
 
+        def _start_heartbeat(start_pct: int, end_pct: int, label: str, est_s: float) -> Tuple[threading.Event, threading.Thread]:
+            stop_ev = threading.Event()
+            step_t0 = time.perf_counter()
+
+            def _beat() -> None:
+                while not stop_ev.wait(3.0):
+                    dt = int(time.perf_counter() - step_t0)
+                    frac = min(0.95, dt / max(est_s, 10.0))
+                    pct = start_pct + int((end_pct - start_pct) * frac)
+                    report(pct, f"{label} ({dt} sn geçti — normalde ~2-3 dk sürer)")
+
+            th = threading.Thread(target=_beat, name="triposr-heartbeat", daemon=True)
+            th.start()
+            return stop_ev, th
+
         with self._run_lock:
-            report(26, "Yerel TripoSR (MIT) 3D sinir ağı yükleniyor...")
+            report(24, "Yerel TripoSR (MIT) 3D sinir ağı yükleniyor...")
             model = self._ensure_loaded()
 
-            report(42, "TripoSR DINO + Triplane Transformer 360° 3D yapıyı çıkarıyor...")
-            with torch.no_grad():
-                scene_codes = model([pil_img], device="cpu")
+            report(36, "TripoSR 360° renkli 3D yapı hesaplanıyor (~2-3 dk sürer)...")
+            stop1, th1 = _start_heartbeat(36, 56, "TripoSR 360° 3D yapı hesaplanıyor", est_s=45.0)
+            try:
+                with torch.no_grad():
+                    scene_codes = model([pil_img], device="cpu")
+            finally:
+                stop1.set()
+                th1.join(timeout=0.5)
 
-            report(68, f"TripoSR {mc_res}³ 3D hacimden renkli mesh çıkarılıyor...")
-            with torch.no_grad():
-                meshes = model.extract_mesh(
-                    scene_codes,
-                    has_vertex_color=True,
-                    resolution=mc_res,
-                    threshold=25.0,
-                )
+            report(58, f"TripoSR {mc_res}³ hacimden renkli mesh örülüyor...")
+            est_mc = {128: 55.0, 168: 120.0, 224: 260.0}.get(mc_res, 120.0)
+            stop2, th2 = _start_heartbeat(58, 84, f"TripoSR {mc_res}³ renkli mesh örülüyor", est_s=est_mc)
+            try:
+                with torch.no_grad():
+                    meshes = model.extract_mesh(
+                        scene_codes,
+                        has_vertex_color=True,
+                        resolution=mc_res,
+                        threshold=25.0,
+                    )
+            finally:
+                stop2.set()
+                th2.join(timeout=0.5)
             self._last_used = time.time()
 
         tm = meshes[0]
