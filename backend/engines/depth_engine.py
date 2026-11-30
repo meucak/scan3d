@@ -1,14 +1,15 @@
 """Engine 1: Neural Depth Anything V2 Small (ONNX CPU) + Watertight Solid Mesh Synthesizer."""
 from __future__ import annotations
 
+import ctypes
+import gc
 import os
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 import cv2
 import numpy as np
-import onnxruntime as ort
 from scipy import ndimage
 
 from .image_utils import DecodedFrame
@@ -26,17 +27,20 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1
 
 
 class DepthEstimator:
-    """Thread-safe lazy singleton for Depth Anything V2 Small ONNX inference on CPU."""
+    """Thread-safe lazy singleton for Depth Anything V2 Small ONNX inference on CPU with idle RAM release."""
 
     _instance: Optional["DepthEstimator"] = None
     _lock = threading.Lock()
+    IDLE_UNLOAD_SEC = float(os.environ.get("SCAN3D_MODEL_IDLE_SEC", "300"))
 
     def __init__(self, model_path: Optional[str] = None):
         self.model_path = self._resolve_model_path(model_path)
-        self._session: Optional[ort.InferenceSession] = None
+        self._session: Optional[Any] = None
         self._input_name: str = "pixel_values"
         self._output_name: str = "predicted_depth"
         self._run_lock = threading.Lock()
+        self._last_used = 0.0
+        self._reaper_started = False
 
     @classmethod
     def get_instance(cls) -> "DepthEstimator":
@@ -67,11 +71,33 @@ class DepthEstimator:
     def available(self) -> bool:
         return self.model_path.exists() and self.model_path.stat().st_size > 1_000_000
 
-    def _ensure_loaded(self) -> ort.InferenceSession:
+    def _start_reaper(self) -> None:
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(45.0)
+                with self._run_lock:
+                    if self._session is not None and (time.time() - self._last_used) > self.IDLE_UNLOAD_SEC:
+                        self._session = None
+                        gc.collect()
+                        try:
+                            ctypes.CDLL("libc.so.6").malloc_trim(0)
+                        except Exception:
+                            pass
+
+        threading.Thread(target=_loop, name="depth-reaper", daemon=True).start()
+
+    def _ensure_loaded(self) -> Any:
         if self._session is not None:
+            self._last_used = time.time()
             return self._session
         if not self.available:
             raise FileNotFoundError(f"ONNX depth model not found at {self.model_path}")
+        import onnxruntime as ort
+
         opts = ort.SessionOptions()
         threads = int(os.environ.get("ORT_THREADS", "3"))
         opts.intra_op_num_threads = max(1, threads)
@@ -86,6 +112,8 @@ class DepthEstimator:
         self._input_name = sess.get_inputs()[0].name
         self._output_name = sess.get_outputs()[0].name
         self._session = sess
+        self._last_used = time.time()
+        self._start_reaper()
         return sess
 
     def predict_disparity(self, rgb: np.ndarray, infer_size: int = 336) -> Tuple[np.ndarray, float]:

@@ -12,6 +12,7 @@ Telefon kameranızdan gerçek, **tam 360°**, **su geçirmez (watertight)** ve 3
 - **Otomatik Canlı Keşif (Live Gist Beacon):** Telefonunuzdan `https://meucak.github.io/scan3d/` adresini açtığınızda uygulama, Kasa'nın güncel HTTPS tünel adresini otomatik bulur, eski/ölü önbellekli adresleri kendi kendine onarır ve anında bağlanır.
 - **Çift Sağlayıcılı Kendi Kendini Onaran HTTPS Tüneli:** Birincil Cloudflare HTTP/2 (`cloudflared`) + üstel geri çekilmeli otomatik `localhost.run` SSH yedeği ve ayrık Docker köprü ağı sayesinde Kasa servisi yeniden başlasa dahi mobil bağlantı kopmaz.
 - **Düzeltilmiş Bulut GPU + Post-SfM Masa Ayırmalı COLMAP/OpenMVS:** `gradio_client` `hf_token=` uyumu + `Hunyuan3D-2mv` PBR `/generation_all` + anonim ZeroGPU kotasında hızlı yedek geçiş; COLMAP'ta kamera pozunu tam sahneden kilitleyip ardından OpenMVS'de `U2NetP --mask-path` ile masayı otomatik temizleyen 2 aşamalı boru hattı ve şeffaf kalite/yedek bildirimleri.
+- **Scale-to-Zero (Talep Üzerine Otomatik Açıl/Kapan — `scan3d-gate`):** Sıfır harici bağımlılıklı Go 1.23 ters vekili (`~8 MB RAM`, `%0.00 CPU`) `:8100` portunda ve Cloudflare tünelinin önünde 7/24 bekler; ağır ML/COLMAP motoru (`scan3d`) boşta **0 MB RAM** tüketir. İlk gerçek tarayıcı veya yetkili API isteğinde `scan3d` **~2.5 saniyede** otomatik uyanır, aktif 3D tarama işi yoksa **10 dk** boşta kalınca kendini otomatik uykuya alır; pasif sağlık yoklamaları motoru uyandırmaz ve GitHub Gist beacon senkronizasyonu uyurken de 7/24 sürer. Tembel `torch`/`onnxruntime` yükleme + `MALLOC_ARENA_MAX=2` + `libc.malloc_trim(0)` ile uyanık baz RAM ~67 MB'da kalır.
 - **ISO/IEC 18004 Uyumlu QR Eşleştirme + Private Network Access CORS (`200 OK`)** ve PyTorch `mmap=True` sıfır-kopyalı düşük RAM TripoSR yüklemesi.
 
 ## 4 Gerçek Açık Kaynak 3D Motoru
@@ -48,9 +49,11 @@ curl -fL -o models/triposr/model.ckpt "https://huggingface.co/stabilityai/TripoS
 curl -fL -o models/u2netp.onnx "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
 curl -fL -o models/depth_anything_v2_small_q.onnx "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
 
-# Docker (COLMAP 4.3 + OpenMVS 2.4 + PyTorch CPU + Cloudflare HTTPS Tüneli)
-docker compose up -d --build
+# Docker (Scale-to-Zero Go Gate + COLMAP 4.3 + OpenMVS 2.4 + PyTorch CPU + Cloudflare HTTPS Tüneli)
+docker compose --profile worker build
+docker compose --profile worker create scan3d
+docker compose up -d scan3d-gate scan3d-tunnel
 ```
 
-- **CLI Komutu (`Kasa` & `Toshi`):** `scan3d` (`scan3d urls`, `scan3d status`, `scan3d logs`, `scan3d restart`)
+- **CLI Komutu (`Kasa` & `Toshi`):** `scan3d` (`scan3d status`, `scan3d wake`, `scan3d sleep`, `scan3d key`, `scan3d devices`, `scan3d logs`, `scan3d stop [--all]`)
 - **Canlı Web / PWA:** `https://meucak.github.io/scan3d/`

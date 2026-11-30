@@ -90,7 +90,10 @@ CONFIG_PATH = DATA_DIR / "config.json"
 BEACON_CONFIG_PATH = DATA_DIR / ".beacon_config.json"
 TUNNEL_LOG_PATH = Path(os.environ.get("TUNNEL_LOG_PATH", "/app/data/logs/cloudflared.log"))
 TUNNEL_STATUS_PATH = Path(os.environ.get("TUNNEL_STATUS_PATH", "/app/data/logs/tunnel-status.json"))
+BEACON_STATUS_PATH = Path(os.environ.get("BEACON_STATUS_PATH", "/app/data/logs/beacon-status.json"))
 TUNNEL_METRICS_URL = os.environ.get("TUNNEL_METRICS_URL", "http://127.0.0.1:20241").rstrip("/")
+GATE_MANAGED = os.environ.get("SCAN3D_GATE_MANAGED", "").strip().lower() in ("1", "true", "yes")
+GATE_SECRET = os.environ.get("SCAN3D_GATE_SECRET", "").strip()
 LAN_IP = os.environ.get("LAN_IP", "192.168.1.100")
 TAILSCALE_IP = os.environ.get("TAILSCALE_IP", "100.69.155.110")
 PORT = int(os.environ.get("PORT", "8100"))
@@ -385,6 +388,8 @@ def _beacon_sync_loop() -> None:
 
 @app.on_event("startup")
 def _start_beacon_thread() -> None:
+    if GATE_MANAGED:
+        return
     t = threading.Thread(target=_beacon_sync_loop, name="scan3d-beacon", daemon=True)
     t.start()
 
@@ -512,6 +517,12 @@ def api_health(request: Request) -> Dict[str, Any]:
     tok = _get_hf_token()
     with _beacon_state_lock:
         beacon_synced = bool(_beacon_state["synced"] and _beacon_state["url"] == tunnel_url)
+    if GATE_MANAGED and not beacon_synced and tunnel_url and BEACON_STATUS_PATH.exists():
+        try:
+            bs = json.loads(BEACON_STATUS_PATH.read_text(encoding="utf-8", errors="ignore"))
+            beacon_synced = bool(bs.get("synced") and str(bs.get("url") or "").rstrip("/") == tunnel_url)
+        except Exception:
+            pass
     with _jobs_lock:
         active = sum(1 for j in _jobs.values() if j["status"] in ("queued", "processing"))
     pair_url = f"{GITHUB_PAGES_URL}?server={tunnel_url}" if tunnel_url else GITHUB_PAGES_URL
@@ -1334,6 +1345,15 @@ def api_delete_scan(scan_id: str) -> Dict[str, Any]:
 
 
 _NO_CACHE_EXTS = {".html", ".js", ".css", ".webmanifest"}
+
+
+@app.get("/_internal/idle-status")
+def internal_idle_status(request: Request) -> Dict[str, Any]:
+    if not GATE_SECRET or request.headers.get("x-scan3d-gate-secret", "") != GATE_SECRET:
+        raise HTTPException(status_code=404, detail="Not found")
+    with _jobs_lock:
+        active = sum(1 for j in _jobs.values() if j["status"] in ("queued", "processing"))
+    return {"ok": True, "active_jobs": active}
 
 
 @app.get("/")

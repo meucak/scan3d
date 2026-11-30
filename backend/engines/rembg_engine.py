@@ -1,21 +1,32 @@
 """Local ONNX AI Foreground Segmentation (U2NetP / Silueta / BRIA RMBG-1.4)."""
 from __future__ import annotations
 
+import ctypes
+import gc
 import os
 import threading
+import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 import cv2
 import numpy as np
-import onnxruntime as ort
 from PIL import Image
 
 
+def _trim_os_memory() -> None:
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 class RembgSegmenter:
-    """Thread-safe lazy singleton for local ONNX neural background removal."""
+    """Thread-safe lazy singleton for local ONNX neural background removal with idle RAM release."""
 
     _instances: dict[str, "RembgSegmenter"] = {}
     _lock = threading.Lock()
+    IDLE_UNLOAD_SEC = float(os.environ.get("SCAN3D_MODEL_IDLE_SEC", "300"))
 
     MODEL_FILES = {
         "fast": ("u2netp.onnx", 320, "imagenet"),
@@ -27,9 +38,11 @@ class RembgSegmenter:
         self.quality = quality if quality in self.MODEL_FILES else "fast"
         fname, self.input_size, self.norm_mode = self.MODEL_FILES[self.quality]
         self.model_path = self._resolve(fname)
-        self._sess: Optional[ort.InferenceSession] = None
+        self._sess: Optional[Any] = None
         self._input_name = "input.1"
         self._run_lock = threading.Lock()
+        self._last_used = 0.0
+        self._reaper_started = False
 
     @classmethod
     def get_instance(cls, quality: str = "fast") -> "RembgSegmenter":
@@ -59,11 +72,29 @@ class RembgSegmenter:
     def available(self) -> bool:
         return self.model_path.exists() and self.model_path.stat().st_size > 500_000
 
-    def _ensure_session(self) -> ort.InferenceSession:
+    def _start_reaper(self) -> None:
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(45.0)
+                with self._run_lock:
+                    if self._sess is not None and (time.time() - self._last_used) > self.IDLE_UNLOAD_SEC:
+                        self._sess = None
+                        _trim_os_memory()
+
+        threading.Thread(target=_loop, name=f"rembg-reaper-{self.quality}", daemon=True).start()
+
+    def _ensure_session(self) -> Any:
         if self._sess is not None:
+            self._last_used = time.time()
             return self._sess
         if not self.available:
             raise FileNotFoundError(f"Segmentation model not found: {self.model_path}")
+        import onnxruntime as ort
+
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, int(os.environ.get("ORT_THREADS", "3")))
         opts.inter_op_num_threads = 1
@@ -75,6 +106,8 @@ class RembgSegmenter:
         )
         self._input_name = sess.get_inputs()[0].name
         self._sess = sess
+        self._last_used = time.time()
+        self._start_reaper()
         return sess
 
     def predict_alpha(self, rgb: np.ndarray) -> np.ndarray:

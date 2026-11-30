@@ -1,16 +1,55 @@
 services:
+  scan3d-gate:
+    image: scan3d-gate:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.gate
+    container_name: scan3d-gate
+    restart: unless-stopped
+    ports:
+      - "8100:8100"
+    mem_limit: 48m
+    memswap_limit: 96m
+    cpus: 0.5
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      - GATE_PORT=8100
+      - BACKEND_CONTAINER=scan3d
+      - BACKEND_URL=http://scan3d:8100
+      - IDLE_TIMEOUT_SEC=${SCAN3D_IDLE_TIMEOUT_SEC:-600}
+      - WAKE_TIMEOUT_SEC=30
+      - REAPER_INTERVAL_SEC=15
+      - SCAN3D_GATE_SECRET=${SCAN3D_GATE_SECRET:-scan3d-gate-internal}
+      - APP_VERSION=2.7.0
+      - GITHUB_PAGES_URL=https://meucak.github.io/scan3d/
+      - TUNNEL_STATUS_PATH=/app/data/logs/tunnel-status.json
+      - BEACON_CONFIG_PATH=/app/data/.beacon_config.json
+      - BEACON_STATUS_PATH=/app/data/logs/beacon-status.json
+      - TUNNEL_METRICS_URL=http://scan3d-tunnel:20241
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8100/_gate/health >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
   scan3d:
     image: scan3d-v2:latest
     build:
       context: .
       dockerfile: Dockerfile
     container_name: scan3d
-    restart: unless-stopped
-    ports:
-      - "8100:8100"
-    mem_limit: 4800m
-    memswap_limit: 6656m
-    cpus: 3.5
+    profiles:
+      - worker
+    restart: "no"
+    mem_limit: 4200m
+    memswap_limit: 6144m
+    cpus: 2.5
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -21,12 +60,18 @@ services:
       - MODELS_DIR=/app/models
       - TUNNEL_LOG_PATH=/app/data/logs/cloudflared.log
       - TUNNEL_STATUS_PATH=/app/data/logs/tunnel-status.json
+      - BEACON_STATUS_PATH=/app/data/logs/beacon-status.json
       - TUNNEL_METRICS_URL=http://scan3d-tunnel:20241
       - LAN_IP=192.168.1.100
       - TAILSCALE_IP=100.69.155.110
       - GITHUB_PAGES_URL=https://meucak.github.io/scan3d/
       - ORT_THREADS=3
-      - TORCH_THREADS=4
+      - TORCH_THREADS=3
+      - MALLOC_ARENA_MAX=2
+      - MALLOC_MMAP_THRESHOLD_=131072
+      - SCAN3D_MODEL_IDLE_SEC=300
+      - SCAN3D_GATE_MANAGED=1
+      - SCAN3D_GATE_SECRET=${SCAN3D_GATE_SECRET:-scan3d-gate-internal}
       - ATEN_CPU_CAPABILITY=default
       - DNNL_MAX_CPU_ISA=AVX
       - MKL_ENABLE_INSTRUCTIONS=SSE4_2
@@ -37,7 +82,7 @@ services:
       - ./models:/app/models
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8100/api/health >/dev/null || exit 1"]
-      interval: 20s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: 20s
@@ -49,14 +94,16 @@ services:
       dockerfile: Dockerfile.tunnel
     container_name: scan3d-tunnel
     restart: unless-stopped
-    mem_limit: 128m
+    mem_limit: 96m
+    memswap_limit: 192m
+    cpus: 0.25
     dns:
       - 1.1.1.1
       - 8.8.8.8
     depends_on:
-      - scan3d
+      - scan3d-gate
     environment:
-      - TUNNEL_TARGET_URL=http://scan3d:8100
+      - TUNNEL_TARGET_URL=http://scan3d-gate:8100
       - TUNNEL_METRICS_ADDR=0.0.0.0:20241
       - TUNNEL_STATUS_PATH=/var/log/tunnel-status.json
     volumes:

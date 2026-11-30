@@ -1,6 +1,7 @@
 """100% Local CPU TripoSR (MIT — Stability AI / Tripo AI) Full-360° AI Image-to-3D Engine."""
 from __future__ import annotations
 
+import ctypes
 import gc
 import os
 import sys
@@ -9,7 +10,14 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 import numpy as np
-import torch
+
+
+def _trim_process_memory() -> None:
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 from .image_utils import DecodedFrame
 from .mesh_ops import (
@@ -34,7 +42,7 @@ class LocalTripoSREngine:
 
     _instance: Optional["LocalTripoSREngine"] = None
     _lock = threading.Lock()
-    IDLE_UNLOAD_SEC = 300.0  # Unload 1.6 GB weights after 5 min idle
+    IDLE_UNLOAD_SEC = float(os.environ.get("SCAN3D_MODEL_IDLE_SEC", "300"))  # Unload 1.6 GB weights after 5 min idle
 
     def __init__(self):
         self.model_dir = self._resolve_model_dir()
@@ -72,6 +80,12 @@ class LocalTripoSREngine:
         cfg = self.model_dir / "config.yaml"
         return ckpt.exists() and cfg.exists() and ckpt.stat().st_size > 100_000_000
 
+    def unload(self) -> None:
+        with self._run_lock:
+            if self._model is not None:
+                self._model = None
+                _trim_process_memory()
+
     def _start_reaper(self) -> None:
         if self._reaper_started:
             return
@@ -83,7 +97,7 @@ class LocalTripoSREngine:
                 with self._run_lock:
                     if self._model is not None and (time.time() - self._last_used) > self.IDLE_UNLOAD_SEC:
                         self._model = None
-                        gc.collect()
+                        _trim_process_memory()
 
         t = threading.Thread(target=_loop, name="triposr-reaper", daemon=True)
         t.start()
@@ -94,6 +108,8 @@ class LocalTripoSREngine:
             return self._model
         if not self.available:
             raise FileNotFoundError(f"TripoSR model ağırlıkları bulunamadı: {self.model_dir}")
+
+        import torch
 
         # Ensure backend/ is on sys.path so `tsr.*` imports cleanly inside OmegaConf find_class
         backend_dir = str(Path(__file__).resolve().parents[1])
@@ -169,6 +185,8 @@ class LocalTripoSREngine:
             return stop_ev, th
 
         with self._run_lock:
+            import torch
+
             report(24, "Yerel TripoSR (MIT) 3D sinir ağı yükleniyor...")
             model = self._ensure_loaded()
 
